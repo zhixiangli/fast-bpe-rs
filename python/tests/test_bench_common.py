@@ -22,6 +22,32 @@ def test_bytes_to_unicode_is_bijective_over_256_bytes() -> None:
     assert mapping[ord("\n")] == "\u010a"
 
 
+def test_onig_compatible_pattern_rewrites_braced_possessive() -> None:
+    rewritten = _common.onig_compatible_pattern(_common.DEFAULT_SPLIT_PATTERN)
+    assert r"\p{N}{1,3}+" not in rewritten
+    assert r"\p{N}{1,3}" in rewritten
+    assert r"\p{L}++" in rewritten
+
+
+def test_peak_rss_mb_ignores_parent_allocation_on_linux() -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    child_code = (
+        f"import sys; sys.path.insert(0, {str(BENCH_DIR)!r}); "
+        "import _common; print(_common.peak_rss_mb())"
+    )
+    parent_code = (
+        "import subprocess, sys; "
+        "buf = bytearray(96 * 1024 * 1024); buf[:] = b'x' * len(buf); "
+        f"out = subprocess.check_output([sys.executable, '-c', {child_code!r}], "
+        "text=True); print(out.strip())"
+    )
+    out = subprocess.check_output(
+        [sys.executable, "-c", parent_code], text=True
+    ).strip()
+    assert float(out) < 64.0
+
+
 def test_materialize_corpus_repeats_after_max_docs_and_writes_arrow(
     tmp_path: Path,
 ) -> None:

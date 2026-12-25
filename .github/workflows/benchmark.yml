@@ -3,6 +3,17 @@ name: Benchmark
 on:
   workflow_dispatch:
     inputs:
+      suite:
+        description: Benchmark suite to run
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - train
+          - train-small
+          - encode-python
+          - encode-rust
       dataset:
         description: Dataset to benchmark
         required: true
@@ -19,12 +30,22 @@ on:
         type: string
         default: "32768"
       runs:
-        description: Number of isolated runs per library
+        description: Number of isolated timed runs per library
         required: true
         type: string
         default: "3"
+      warmup:
+        description: Number of discarded warmup rounds per library
+        required: true
+        type: string
+        default: "1"
+      threads:
+        description: Optional thread count (leave blank for runner default)
+        required: false
+        type: string
+        default: ""
       libraries:
-        description: Comma-separated libraries to benchmark
+        description: Comma-separated libraries for the full train job
         required: true
         type: string
         default: fast-bpe-rs-arrow,fast-bpe-rs,rustbpe,tokenizers
@@ -33,14 +54,26 @@ on:
         required: false
         type: string
         default: ""
+      small_max_docs:
+        description: Document cap for small minbpe comparison runs
+        required: true
+        type: string
+        default: "200"
+      small_vocab_size:
+        description: Target vocabulary size for small minbpe training run
+        required: true
+        type: string
+        default: "1024"
 
 permissions:
   contents: read
 
 jobs:
-  benchmark:
+  train:
     name: Train benchmark (${{ inputs.dataset }})
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'train' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
@@ -62,7 +95,7 @@ jobs:
 
       - name: Create benchmark virtual environment and install base deps
         run: |
-          uv venv .bench-venv
+          uv venv --python 3.12 .bench-venv
           uv pip install --python .bench-venv/bin/python \
             "maturin>=1.12,<2.0" \
             "pyarrow>=14.0" \
@@ -77,22 +110,30 @@ jobs:
             uv pip install --python .bench-venv/bin/python "tokenizers>=0.20,<1.0"
           fi
           if [[ ",$LIBRARIES," == *",rustbpe,"* ]]; then
-            uv pip install --python .bench-venv/bin/python rustbpe || echo "rustbpe unavailable; will be marked skipped"
+            uv pip install --python .bench-venv/bin/python rustbpe \
+              || uv pip install --python .bench-venv/bin/python "git+https://github.com/karpathy/rustbpe.git" \
+              || echo "rustbpe unavailable; will be marked skipped"
           fi
           if [[ ",$LIBRARIES," == *",minbpe,"* ]]; then
-            uv pip install --python .bench-venv/bin/python "git+https://github.com/karpathy/minbpe.git" || echo "minbpe unavailable; will be marked skipped"
+            uv pip install --python .bench-venv/bin/python regex
+            if git clone --depth 1 https://github.com/karpathy/minbpe.git .bench-venv/minbpe-repo; then
+              echo "$PWD/.bench-venv/minbpe-repo" > .bench-venv/lib/python3.12/site-packages/minbpe.pth
+            else
+              echo "minbpe unavailable; will be marked skipped"
+            fi
           fi
 
       - name: Build and install fast-bpe-rs (release)
         run: |
-          uv run --python .bench-venv/bin/python maturin build --release --strip --out dist
-          uv pip install --python .bench-venv/bin/python --force-reinstall dist/*.whl
+          VIRTUAL_ENV="$PWD/.bench-venv" .bench-venv/bin/maturin develop --release
 
-      - name: Run benchmark harness
+      - name: Run training benchmark harness
         env:
           DATASET: ${{ inputs.dataset }}
           VOCAB_SIZE: ${{ inputs.vocab_size }}
           RUNS: ${{ inputs.runs }}
+          WARMUP: ${{ inputs.warmup }}
+          THREADS: ${{ inputs.threads }}
           LIBRARIES: ${{ inputs.libraries }}
           MAX_DOCS: ${{ inputs.max_docs }}
         run: |
@@ -100,20 +141,335 @@ jobs:
           if [[ -n "$MAX_DOCS" ]]; then
             EXTRA_ARGS+=(--max-docs "$MAX_DOCS")
           fi
+          if [[ -n "$THREADS" ]]; then
+            EXTRA_ARGS+=(--threads "$THREADS")
+          fi
           .bench-venv/bin/python benchmarks/bench_train.py \
             --dataset "$DATASET" \
             --vocab-size "$VOCAB_SIZE" \
             --runs "$RUNS" \
+            --warmup "$WARMUP" \
             --libraries "$LIBRARIES" \
             --label "github-actions-ubuntu-latest" \
-            --output-json bench-results/results.json \
-            --output-markdown bench-results/results.md \
-            --output-svg bench-results/results.svg \
+            --output-json bench-results/train-results.json \
+            --output-markdown bench-results/train-results.md \
+            --output-svg bench-results/train-results.svg \
             "${EXTRA_ARGS[@]}"
-          cat bench-results/results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Append summary
+        if: always()
+        run: |
+          if [[ -f bench-results/train-results.md ]]; then
+            cat bench-results/train-results.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload benchmark results
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: benchmark-results-${{ inputs.dataset }}-v${{ inputs.vocab_size }}
+          name: benchmark-results-train-${{ inputs.dataset }}-v${{ inputs.vocab_size }}
           path: bench-results
+          if-no-files-found: ignore
+
+  train-small:
+    name: Train benchmark (small, with minbpe)
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'train-small' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Create benchmark virtual environment and install deps
+        run: |
+          uv venv --python 3.12 .bench-venv
+          uv pip install --python .bench-venv/bin/python \
+            "maturin>=1.12,<2.0" \
+            "pyarrow>=14.0" \
+            "datasets>=2.0" \
+            "tiktoken>=0.12" \
+            "tokenizers>=0.20,<1.0" \
+            regex
+          uv pip install --python .bench-venv/bin/python rustbpe \
+            || uv pip install --python .bench-venv/bin/python "git+https://github.com/karpathy/rustbpe.git" \
+            || echo "rustbpe unavailable; will be marked skipped"
+          if git clone --depth 1 https://github.com/karpathy/minbpe.git .bench-venv/minbpe-repo; then
+            echo "$PWD/.bench-venv/minbpe-repo" > .bench-venv/lib/python3.12/site-packages/minbpe.pth
+          else
+            echo "minbpe unavailable; will be marked skipped"
+          fi
+          VIRTUAL_ENV="$PWD/.bench-venv" .bench-venv/bin/maturin develop --release
+
+      - name: Run small training benchmark
+        env:
+          DATASET: ${{ inputs.dataset == 'synthetic' && 'synthetic' || 'wikitext-2-raw-v1' }}
+          SMALL_VOCAB: ${{ inputs.small_vocab_size }}
+          SMALL_DOCS: ${{ inputs.small_max_docs }}
+          RUNS: ${{ inputs.runs }}
+          WARMUP: ${{ inputs.warmup }}
+          THREADS: ${{ inputs.threads }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ -n "$THREADS" ]]; then
+            EXTRA_ARGS+=(--threads "$THREADS")
+          fi
+          .bench-venv/bin/python benchmarks/bench_train.py \
+            --dataset "$DATASET" \
+            --vocab-size "$SMALL_VOCAB" \
+            --max-docs "$SMALL_DOCS" \
+            --runs "$RUNS" \
+            --warmup "$WARMUP" \
+            --libraries "fast-bpe-rs-arrow,fast-bpe-rs,rustbpe,tokenizers,minbpe" \
+            --label "github-actions-ubuntu-latest-small" \
+            --output-json bench-results/train-small-results.json \
+            --output-markdown bench-results/train-small-results.md \
+            --output-svg bench-results/train-small-results.svg \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Append summary
+        if: always()
+        run: |
+          if [[ -f bench-results/train-small-results.md ]]; then
+            cat bench-results/train-small-results.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-train-small-v${{ inputs.small_vocab_size }}
+          path: bench-results
+          if-no-files-found: ignore
+
+  encode-python:
+    name: Inference benchmark (Python)
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'encode-python' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Create benchmark virtual environment and install deps
+        run: |
+          uv venv --python 3.12 .bench-venv
+          uv pip install --python .bench-venv/bin/python \
+            "maturin>=1.12,<2.0" \
+            "pyarrow>=14.0" \
+            "datasets>=2.0" \
+            "tiktoken>=0.12" \
+            "tokenizers>=0.20,<1.0" \
+            regex
+          uv pip install --python .bench-venv/bin/python rustbpe \
+            || uv pip install --python .bench-venv/bin/python "git+https://github.com/karpathy/rustbpe.git" \
+            || echo "rustbpe unavailable; will be marked skipped"
+          if git clone --depth 1 https://github.com/karpathy/minbpe.git .bench-venv/minbpe-repo; then
+            echo "$PWD/.bench-venv/minbpe-repo" > .bench-venv/lib/python3.12/site-packages/minbpe.pth
+          else
+            echo "minbpe unavailable; will be marked skipped"
+          fi
+          VIRTUAL_ENV="$PWD/.bench-venv" .bench-venv/bin/maturin develop --release
+
+      - name: Run Python inference benchmark
+        env:
+          DATASET: ${{ inputs.dataset }}
+          VOCAB_SIZE: ${{ inputs.vocab_size }}
+          RUNS: ${{ inputs.runs }}
+          WARMUP: ${{ inputs.warmup }}
+          THREADS: ${{ inputs.threads }}
+          MAX_DOCS: ${{ inputs.max_docs }}
+          SMALL_DOCS: ${{ inputs.small_max_docs }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ -n "$MAX_DOCS" ]]; then
+            EXTRA_ARGS+=(--train-max-docs "$MAX_DOCS")
+          fi
+          if [[ -n "$THREADS" ]]; then
+            EXTRA_ARGS+=(--threads "$THREADS")
+          fi
+          .bench-venv/bin/python benchmarks/bench_encode.py \
+            --dataset "$DATASET" \
+            --vocab-size "$VOCAB_SIZE" \
+            --runs "$RUNS" \
+            --warmup "$WARMUP" \
+            --libraries "fast-bpe-rs,tiktoken,tokenizers,rustbpe" \
+            --save-model-dir bench-model \
+            --label "github-actions-ubuntu-latest" \
+            --output-json bench-results/encode-py-results.json \
+            --output-markdown bench-results/encode-py-results.md \
+            --output-svg bench-results/encode-py-results.svg \
+            "${EXTRA_ARGS[@]}"
+
+          SMALL_ARGS=()
+          if [[ -n "$THREADS" ]]; then
+            SMALL_ARGS+=(--threads "$THREADS")
+          fi
+          .bench-venv/bin/python benchmarks/bench_encode.py \
+            --dataset "$DATASET" \
+            --model-dir bench-model \
+            --eval-max-docs "$SMALL_DOCS" \
+            --runs "$RUNS" \
+            --warmup "$WARMUP" \
+            --libraries "fast-bpe-rs,tiktoken,tokenizers,minbpe" \
+            --label "github-actions-ubuntu-latest-small" \
+            --output-json bench-results/encode-py-small-results.json \
+            --output-markdown bench-results/encode-py-small-results.md \
+            --output-svg bench-results/encode-py-small-results.svg \
+            "${SMALL_ARGS[@]}"
+
+      - name: Upload shared model artifact for Rust job
+        if: ${{ inputs.suite == 'all' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-model
+          path: bench-model
+          retention-days: 1
+
+      - name: Append summary
+        if: always()
+        run: |
+          for f in bench-results/encode-py-results.md bench-results/encode-py-small-results.md; do
+            if [[ -f "$f" ]]; then
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-encode-python-${{ inputs.dataset }}-v${{ inputs.vocab_size }}
+          path: bench-results
+          if-no-files-found: ignore
+
+  encode-rust:
+    name: Inference benchmark (Rust)
+    needs: [encode-python]
+    if: ${{ !cancelled() && (inputs.suite == 'encode-rust' || (inputs.suite == 'all' && needs.encode-python.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            benchmarks/rust-compare -> benchmarks/rust-compare/target
+
+      - name: Download shared model artifact
+        if: ${{ inputs.suite == 'all' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: bench-model
+          path: bench-model
+
+      - name: Prepare model when run standalone
+        if: ${{ inputs.suite != 'all' }}
+        uses: astral-sh/setup-uv@v7
+
+      - name: Build model and eval split (standalone)
+        if: ${{ inputs.suite != 'all' }}
+        env:
+          DATASET: ${{ inputs.dataset }}
+          VOCAB_SIZE: ${{ inputs.vocab_size }}
+          MAX_DOCS: ${{ inputs.max_docs }}
+        run: |
+          uv venv --python 3.12 .bench-venv
+          uv pip install --python .bench-venv/bin/python \
+            "maturin>=1.12,<2.0" "pyarrow>=14.0" "datasets>=2.0"
+          VIRTUAL_ENV="$PWD/.bench-venv" .bench-venv/bin/maturin develop --release
+          EXTRA_ARGS=()
+          if [[ -n "$MAX_DOCS" ]]; then
+            EXTRA_ARGS+=(--train-max-docs "$MAX_DOCS")
+          fi
+          .bench-venv/bin/python benchmarks/bench_encode.py \
+            --dataset "$DATASET" \
+            --vocab-size "$VOCAB_SIZE" \
+            --prepare-only \
+            --save-model-dir bench-model \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Run rust-compare unit tests
+        run: cargo test --manifest-path benchmarks/rust-compare/Cargo.toml
+
+      - name: Run Rust inference benchmark
+        env:
+          DATASET: ${{ inputs.dataset }}
+          RUNS: ${{ inputs.runs }}
+          WARMUP: ${{ inputs.warmup }}
+          THREADS: ${{ inputs.threads }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ -n "$THREADS" ]]; then
+            EXTRA_ARGS+=(--threads "$THREADS")
+          fi
+          cargo run --manifest-path benchmarks/rust-compare/Cargo.toml --release -- \
+            --tiktoken bench-model/model.tiktoken \
+            --corpus-jsonl bench-model/eval.jsonl \
+            --dataset "$DATASET" \
+            --runs "$RUNS" \
+            --warmup "$WARMUP" \
+            --label "github-actions-ubuntu-latest" \
+            --output-json bench-results/encode-rust-results.json \
+            --output-markdown bench-results/encode-rust-results.md \
+            "${EXTRA_ARGS[@]}"
+          python3 benchmarks/_common.py render-svg \
+            --input-json bench-results/encode-rust-results.json \
+            --output-svg bench-results/encode-rust-results.svg
+
+      - name: Append summary
+        if: always()
+        run: |
+          if [[ -f bench-results/encode-rust-results.md ]]; then
+            cat bench-results/encode-rust-results.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-encode-rust-${{ inputs.dataset }}-v${{ inputs.vocab_size }}
+          path: bench-results
+          if-no-files-found: ignore
