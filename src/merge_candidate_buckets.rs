@@ -19,17 +19,20 @@ struct MergeCandidateBucketNode {
 pub(crate) struct MergeCandidateBuckets {
     nodes: Vec<Option<MergeCandidateBucketNode>>,
     free_nodes: Vec<usize>,
-    count_to_node: FxHashMap<u32, usize>,
-    sorted_counts: BTreeSet<u32>,
+    count_to_node: FxHashMap<u64, usize>,
+    sorted_counts: BTreeSet<u64>,
     head: Option<usize>,
 }
 
 impl MergeCandidateBuckets {
-    /// Clears all buckets and internal node indexes.
+    /// Clears all buckets and internal node indexes, releasing heap allocations.
     pub(crate) fn clear(&mut self) {
         self.nodes.clear();
+        self.nodes.shrink_to_fit();
         self.free_nodes.clear();
+        self.free_nodes.shrink_to_fit();
         self.count_to_node.clear();
+        self.count_to_node.shrink_to_fit();
         self.sorted_counts.clear();
         self.head = None;
     }
@@ -46,7 +49,7 @@ impl MergeCandidateBuckets {
     }
 
     /// Adds a pair to the given frequency bucket, creating the bucket if needed.
-    pub(crate) fn insert(&mut self, count: u32, token_id_pair: TokenIdPair) {
+    pub(crate) fn insert(&mut self, count: u64, token_id_pair: TokenIdPair) {
         debug_assert!(count > 0, "count buckets must be positive");
         let node_index = self.ensure_bucket(count);
         self.node_mut(node_index)
@@ -60,8 +63,8 @@ impl MergeCandidateBuckets {
     pub(crate) fn update_token_id_pair(
         &mut self,
         token_id_pair: TokenIdPair,
-        old_count: u32,
-        new_count: u32,
+        old_count: u64,
+        new_count: u64,
     ) {
         if old_count > 0 {
             self.remove_from_bucket(old_count, token_id_pair);
@@ -108,7 +111,7 @@ impl MergeCandidateBuckets {
     /// - O(1) when the bucket already exists (hash-map lookup).
     /// - O(log k) when creating a new bucket, where `k` is the number of
     ///   non-empty buckets, by using an ordered set to find adjacent counts.
-    fn ensure_bucket(&mut self, count: u32) -> usize {
+    fn ensure_bucket(&mut self, count: u64) -> usize {
         if let Some(&existing) = self.count_to_node.get(&count) {
             return existing;
         }
@@ -144,7 +147,7 @@ impl MergeCandidateBuckets {
     }
 
     /// Removes a pair from `count`, unlinking and recycling the bucket if it becomes empty.
-    fn remove_from_bucket(&mut self, count: u32, token_id_pair: TokenIdPair) {
+    fn remove_from_bucket(&mut self, count: u64, token_id_pair: TokenIdPair) {
         let node_index = *self
             .count_to_node
             .get(&count)
@@ -222,5 +225,32 @@ mod tests {
 
         assert!(buckets.is_empty());
         assert!(buckets.best_token_id_pair().is_none());
+    }
+
+    #[test]
+    fn tracks_counts_above_u32_max() {
+        let mut buckets = MergeCandidateBuckets::default();
+        let low = u64::from(u32::MAX) + 1;
+        let high = u64::from(u32::MAX) + 10;
+        buckets.insert(low, (1, 2));
+        buckets.insert(high, (3, 4));
+
+        assert_eq!(buckets.best_token_id_pair(), Some((3, 4)));
+        buckets.update_token_id_pair((3, 4), high, low);
+        assert_eq!(buckets.best_token_id_pair(), Some((1, 2)));
+    }
+
+    #[test]
+    fn clear_releases_internal_capacity() {
+        let mut buckets = MergeCandidateBuckets::default();
+        for count in 1..=32 {
+            buckets.insert(count, (count as u32, count as u32 + 1));
+        }
+        buckets.clear();
+
+        assert!(buckets.is_empty());
+        assert_eq!(buckets.nodes.capacity(), 0);
+        assert_eq!(buckets.free_nodes.capacity(), 0);
+        assert_eq!(buckets.count_to_node.capacity(), 0);
     }
 }

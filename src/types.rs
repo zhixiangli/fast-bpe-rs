@@ -9,7 +9,7 @@ pub(crate) type MergeNodeSlot = u32;
 pub(crate) type TokenIdPair = (TokenId, TokenId);
 /// Index into [`crate::bpe::BPE`] training merge sequences.
 pub(crate) type MergeSequenceIndex = usize;
-/// All observed locations for a pair, ordered deterministically for stable iteration.
+/// Observed locations for a pair (sorted when drained so overlapping merges run left-to-right).
 pub(crate) type TokenIdPairOccurrences = rustc_hash::FxHashSet<(MergeSequenceIndex, MergeNodeSlot)>;
 /// Fast hash map used for pair-keyed training indexes.
 pub(crate) type SeedMap<V> = rustc_hash::FxHashMap<TokenIdPair, V>;
