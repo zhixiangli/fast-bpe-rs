@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.7.0](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.6.1...v0.7.0) (2026-12-25)
+
+
+### Features
+
+* **bpe:** add encode_ordinary, allowed_special, and encode_batch ([b95051f](https://github.com/zhixiangli/fast-bpe-rs/commit/b95051f4f18cebc2f2d60912971f837427f01e13))
+* **bpe:** add persistence, tiktoken export, and inspection APIs ([4270995](https://github.com/zhixiangli/fast-bpe-rs/commit/4270995706ca6423eddcf92ed67c9c6815388975))
+* **cargo:** gate python, mimalloc, and arrow features ([618fd87](https://github.com/zhixiangli/fast-bpe-rs/commit/618fd87bce57d0a18cd918a2b30bc43a8eee76a8))
+* **python:** make split_pattern optional and ship type stubs ([cd95bb6](https://github.com/zhixiangli/fast-bpe-rs/commit/cd95bb614473c5fa8ed812e7363ff534990c7d18))
+
+
+### Bug Fixes
+
+* **bpe:** cache regexes, release buffers, sort merges, and use u64 counts ([515b7b7](https://github.com/zhixiangli/fast-bpe-rs/commit/515b7b790e2d9a4217def2ba5d2f3856a4f59e87))
+
+
+### Performance Improvements
+
+* **bench:** add benchmark harness, workflow, and Criterion bench ([40366fd](https://github.com/zhixiangli/fast-bpe-rs/commit/40366fdfe1101c2a4d12a483d0e3407a05eb0053))
+
 ## [0.6.1](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.6.0...v0.6.1) (2026-04-09)
 
 
