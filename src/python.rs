@@ -69,14 +69,20 @@ impl PyBPE {
 
 #[pymethods]
 impl PyBPE {
+    /// Default GPT-style split regex that preserves whitespace.
+    #[classattr]
+    const DEFAULT_SPLIT_PATTERN: &'static str = BPE::DEFAULT_SPLIT_PATTERN;
+
     /// Creates a Python-facing BPE model and translates construction errors into `ValueError`.
+    ///
+    /// When `split_pattern` is omitted or `None`, `BPE.DEFAULT_SPLIT_PATTERN` is used.
     #[new]
-    #[pyo3(signature = (split_pattern, special_tokens=None))]
+    #[pyo3(signature = (split_pattern=None, special_tokens=None))]
     fn py_new(
-        split_pattern: &str,
+        split_pattern: Option<&str>,
         special_tokens: Option<HashMap<String, TokenId>>,
     ) -> PyResult<Self> {
-        let inner = BPE::new(Some(split_pattern), special_tokens).map_err(bpe_error_to_py)?;
+        let inner = BPE::new(split_pattern, special_tokens).map_err(bpe_error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -279,8 +285,14 @@ mod tests {
     }
 
     #[test]
+    fn py_new_defaults_to_default_split_pattern_when_none() {
+        let bpe = PyBPE::py_new(None, None).expect("default pattern should construct");
+        assert_eq!(bpe.pattern(), BPE::DEFAULT_SPLIT_PATTERN);
+    }
+
+    #[test]
     fn py_new_returns_value_error_for_invalid_regex() {
-        let err = match PyBPE::py_new("(", None) {
+        let err = match PyBPE::py_new(Some("("), None) {
             Ok(_) => panic!("invalid regex should fail"),
             Err(err) => err,
         };
@@ -296,7 +308,10 @@ mod tests {
 
     #[test]
     fn py_new_returns_value_error_for_invalid_special_token_ids() {
-        let err = match PyBPE::py_new("(?s).+", Some(HashMap::from([("<pad>".to_owned(), 42)]))) {
+        let err = match PyBPE::py_new(
+            Some("(?s).+"),
+            Some(HashMap::from([("<pad>".to_owned(), 42)])),
+        ) {
             Ok(_) => panic!("special token ids in the base vocabulary should fail"),
             Err(err) => err,
         };
@@ -309,7 +324,7 @@ mod tests {
 
     #[test]
     fn python_wrapper_trains_encodes_and_decodes() {
-        let mut bpe = PyBPE::py_new("(?s).+", None).expect("valid regex should construct");
+        let mut bpe = PyBPE::py_new(Some("(?s).+"), None).expect("valid regex should construct");
         bpe.train_from_docs(257, ["abab"].into_iter());
 
         prepare_python();
@@ -337,7 +352,7 @@ mod tests {
     #[test]
     fn python_wrapper_supports_special_tokens() {
         let mut bpe = PyBPE::py_new(
-            "(?s).+",
+            Some("(?s).+"),
             Some(HashMap::from([
                 ("<pad>".to_owned(), 600),
                 ("<eos>".to_owned(), 601),
@@ -360,7 +375,7 @@ mod tests {
 
     #[test]
     fn decode_to_string_surfaces_unicode_decode_errors() {
-        let mut bpe = PyBPE::py_new("(?s).+", None).expect("valid regex should construct");
+        let mut bpe = PyBPE::py_new(Some("(?s).+"), None).expect("valid regex should construct");
         bpe.train_from_docs(257, ["éa"].into_iter());
 
         prepare_python();

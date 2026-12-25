@@ -68,6 +68,7 @@ fn fast_bpe_rs(
 
     let _ = pyo3_log::try_init();
     module.add_class::<PyBPE>()?;
+    module.add("DEFAULT_SPLIT_PATTERN", BPE::DEFAULT_SPLIT_PATTERN)?;
     Ok(())
 }
 
@@ -97,6 +98,10 @@ mod tests {
 
             let exported = module.getattr("BPE")?;
             assert_eq!(exported.getattr("__name__")?.extract::<&str>()?, "BPE");
+            assert_eq!(
+                module.getattr("DEFAULT_SPLIT_PATTERN")?.extract::<&str>()?,
+                BPE::DEFAULT_SPLIT_PATTERN
+            );
             Ok(())
         })
         .expect("module should register the Python BPE class");
