@@ -77,7 +77,7 @@
 * use FxHashMap for BPE state and reserve train capacities ([#124](https://github.com/zhixiangli/fast-bpe-rs/issues/124)) ([50602db](https://github.com/zhixiangli/fast-bpe-rs/commit/50602db8a82ccab6d249139461cbc98f59fac54a))
 * use hashmap buckets for token-pair frequency index ([#115](https://github.com/zhixiangli/fast-bpe-rs/issues/115)) ([85cdd5d](https://github.com/zhixiangli/fast-bpe-rs/commit/85cdd5dced887117fb4666149e3e7c3d5c360722))
 
-## [0.4.5](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.4.4...v0.4.5) (2026-04-05)
+## [0.4.5](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.4.4...4693ef5) (2026-04-05)
 
 
 ### Bug Fixes
