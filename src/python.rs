@@ -1,10 +1,12 @@
 use crate::bpe::{AllowedSpecial, BPE};
+use crate::error::BPEError;
 use crate::types::TokenId;
 use pyo3::exceptions::{PyTypeError, PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyBytes, PyFrozenSet, PySet, PyString};
-use std::collections::{HashMap, HashSet};
+use pyo3::types::{PyBytes, PyDict, PyFrozenSet, PySet, PyString, PyType};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 #[cfg(feature = "arrow")]
 use arrow::array::{Array, ArrayRef, AsArray, make_array};
@@ -12,6 +14,13 @@ use arrow::array::{Array, ArrayRef, AsArray, make_array};
 use arrow::datatypes::DataType;
 #[cfg(feature = "arrow")]
 use arrow::pyarrow::FromPyArrow;
+
+fn bpe_error_to_py(err: BPEError) -> PyErr {
+    match err {
+        BPEError::Io(io_err) => PyErr::from(io_err),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
 
 fn parse_allowed_special(
     py: Python<'_>,
@@ -67,8 +76,7 @@ impl PyBPE {
         split_pattern: &str,
         special_tokens: Option<HashMap<String, TokenId>>,
     ) -> PyResult<Self> {
-        let inner = BPE::new(Some(split_pattern), special_tokens)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = BPE::new(Some(split_pattern), special_tokens).map_err(bpe_error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -171,6 +179,71 @@ impl PyBPE {
     /// Encodes a sequence of strings as ordinary text in parallel using Rayon while releasing the GIL.
     fn encode_ordinary_batch(&self, py: Python<'_>, docs: Vec<PyBackedStr>) -> Vec<Vec<TokenId>> {
         py.detach(|| self.inner.encode_ordinary_batch(&docs))
+    }
+
+    /// Returns the regex pattern source used to split regular text into chunks.
+    fn pattern(&self) -> &str {
+        self.inner.pattern()
+    }
+
+    /// Returns the total vocabulary size (base bytes, learned merges, and special tokens).
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    /// Returns configured special tokens mapped to their assigned IDs.
+    fn special_tokens(&self) -> BTreeMap<String, TokenId> {
+        self.inner.special_tokens()
+    }
+
+    /// Returns learned merges as `((left_id, right_id), merged_id)` ordered by `merged_id`.
+    fn merges(&self) -> Vec<((TokenId, TokenId), TokenId)> {
+        self.inner.merges()
+    }
+
+    /// Returns `tiktoken`-compatible `dict[bytes, int]` mergeable ranks (excluding special tokens),
+    /// inserted in ascending rank order.
+    fn get_mergeable_ranks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let ranks = self.inner.get_mergeable_ranks();
+        let dict = PyDict::new(py);
+        for (token_bytes, rank) in ranks {
+            dict.set_item(PyBytes::new(py, &token_bytes), rank)?;
+        }
+        Ok(dict)
+    }
+
+    /// Saves the complete tokenizer state (pattern, special tokens, merges) as JSON.
+    fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        py.detach(|| self.inner.save(path)).map_err(bpe_error_to_py)
+    }
+
+    /// Loads a tokenizer previously saved with `save()`.
+    #[classmethod]
+    fn load(_cls: &Bound<'_, PyType>, py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        let inner = py.detach(|| BPE::load(path)).map_err(bpe_error_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Exports mergeable ranks in `tiktoken` base64 line format (excluding special tokens).
+    fn save_tiktoken(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        py.detach(|| self.inner.save_tiktoken(path))
+            .map_err(bpe_error_to_py)
+    }
+
+    /// Loads mergeable ranks from a `tiktoken` base64 file.
+    #[classmethod]
+    #[pyo3(signature = (path, split_pattern=None, special_tokens=None))]
+    fn load_tiktoken(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        path: PathBuf,
+        split_pattern: Option<&str>,
+        special_tokens: Option<HashMap<String, TokenId>>,
+    ) -> PyResult<Self> {
+        let inner = py
+            .detach(|| BPE::load_tiktoken(path, split_pattern, special_tokens))
+            .map_err(bpe_error_to_py)?;
+        Ok(Self { inner })
     }
 
     /// Decodes token ids into raw Python `bytes`.

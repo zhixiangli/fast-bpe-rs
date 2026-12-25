@@ -43,6 +43,7 @@ mod bpe;
 mod error;
 mod merge_candidate_buckets;
 mod merge_sequence;
+mod persistence;
 #[cfg(feature = "python")]
 mod python;
 mod types;

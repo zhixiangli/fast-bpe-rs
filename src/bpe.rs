@@ -10,7 +10,7 @@ use hashbrown::HashMap as HbHashMap;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHasher};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::time::Instant;
 
@@ -432,7 +432,7 @@ impl BPE {
         self.merge_candidate_buckets.best_token_id_pair()
     }
 
-    fn register_merged_token(&mut self, merged_id: TokenId, token_id_pair: TokenIdPair) {
+    pub(crate) fn register_merged_token(&mut self, merged_id: TokenId, token_id_pair: TokenIdPair) {
         let left_bytes = &self.vocab[&token_id_pair.0];
         let right_bytes = &self.vocab[&token_id_pair.1];
         let mut new_bytes = Vec::with_capacity(left_bytes.len() + right_bytes.len());
@@ -744,6 +744,82 @@ impl BPE {
             .collect()
     }
 
+    /// Returns the regex pattern source used to split regular text into chunks.
+    pub fn pattern(&self) -> &str {
+        self.split_pattern.as_str()
+    }
+
+    /// Returns the total vocabulary size (256 base bytes, learned merges, and special tokens).
+    pub fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
+
+    /// Returns all configured special tokens mapped to their assigned IDs, ordered by token text.
+    pub fn special_tokens(&self) -> BTreeMap<String, TokenId> {
+        self.special_tokens
+            .iter()
+            .map(|(token, &id)| (token.clone(), id))
+            .collect()
+    }
+
+    /// Returns all learned merge rules as `((left_id, right_id), merged_id)`, sorted by `merged_id`.
+    pub fn merges(&self) -> Vec<(TokenIdPair, TokenId)> {
+        let mut merges: Vec<(TokenIdPair, TokenId)> = self
+            .merge_map
+            .iter()
+            .map(|(&pair, &merged_id)| (pair, merged_id))
+            .collect();
+        merges.sort_unstable_by_key(|&(_, merged_id)| merged_id);
+        merges
+    }
+
+    /// Returns `tiktoken`-compatible `(token_bytes, rank)` entries for the base byte vocabulary
+    /// (`0..=255`) and all learned merges, excluding special tokens, sorted by ascending rank.
+    pub fn get_mergeable_ranks(&self) -> Vec<(Vec<u8>, TokenId)> {
+        let special_ids: HashSet<TokenId> = self.special_tokens.values().copied().collect();
+        let mut ranks: Vec<(Vec<u8>, TokenId)> = self
+            .vocab
+            .iter()
+            .filter(|(id, _)| !special_ids.contains(id))
+            .map(|(&id, bytes)| (bytes.clone(), id))
+            .collect();
+        ranks.sort_unstable_by_key(|&(_, id)| id);
+        ranks
+    }
+
+    pub(crate) fn encode_bytes_with_merges(&self, bytes: &[u8]) -> Vec<TokenId> {
+        let mut merge_sequence = MergeSequence::new(bytes);
+        self.apply_merges_in_place(&mut merge_sequence);
+        merge_sequence
+            .iter()
+            .map(|(_, node)| node.token_id)
+            .collect()
+    }
+
+    fn apply_merges_in_place(&self, merge_sequence: &mut MergeSequence) {
+        loop {
+            let mut best: Option<(TokenId, MergeNodeSlot, MergeNodeSlot)> = None;
+            let mut previous: Option<(MergeNodeSlot, TokenId)> = None;
+
+            for (pos, node) in merge_sequence.iter() {
+                if let Some((prev_slot, prev_id)) = previous {
+                    let token_id_pair = (prev_id, node.token_id);
+                    if let Some(&merge_id) = self.merge_map.get(&token_id_pair)
+                        && best.is_none_or(|(best_id, _, _)| merge_id < best_id)
+                    {
+                        best = Some((merge_id, prev_slot, pos));
+                    }
+                }
+                previous = Some((pos, node.token_id));
+            }
+
+            let Some((merge_id, left_slot, right_slot)) = best else {
+                break;
+            };
+            merge_sequence.splice(left_slot, right_slot, merge_id);
+        }
+    }
+
     fn encode_with_special_pattern(
         &self,
         doc: &str,
@@ -753,28 +829,7 @@ impl BPE {
         let mut encoded = Vec::new();
 
         for merge_sequence in &mut merge_sequences {
-            loop {
-                let mut best: Option<(TokenId, MergeNodeSlot, MergeNodeSlot)> = None;
-                let mut previous: Option<(MergeNodeSlot, TokenId)> = None;
-
-                for (pos, node) in merge_sequence.iter() {
-                    if let Some((prev_slot, prev_id)) = previous {
-                        let token_id_pair = (prev_id, node.token_id);
-                        if let Some(&merge_id) = self.merge_map.get(&token_id_pair)
-                            && best.is_none_or(|(best_id, _, _)| merge_id < best_id)
-                        {
-                            best = Some((merge_id, prev_slot, pos));
-                        }
-                    }
-                    previous = Some((pos, node.token_id));
-                }
-
-                let Some((merge_id, left_slot, right_slot)) = best else {
-                    break;
-                };
-                merge_sequence.splice(left_slot, right_slot, merge_id);
-            }
-
+            self.apply_merges_in_place(merge_sequence);
             encoded.extend(merge_sequence.iter().map(|(_, node)| node.token_id));
         }
 
@@ -1370,5 +1425,37 @@ mod tests {
                 .map(|doc| bpe.encode_with_special(doc, &only_eos))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn inspection_accessors_return_sorted_deterministic_metadata() {
+        let mut bpe = BPE::new(Some(r"(?s).+"), Some([("<eos>", 257), ("<pad>", 256)]))
+            .expect("valid config should construct");
+        bpe.train(260, ["ababab"]);
+
+        assert_eq!(bpe.pattern(), r"(?s).+");
+        assert_eq!(bpe.vocab_size(), 256 + 2 + 2);
+        assert_eq!(
+            bpe.special_tokens(),
+            std::collections::BTreeMap::from([
+                ("<eos>".to_owned(), 257),
+                ("<pad>".to_owned(), 256)
+            ])
+        );
+
+        let merges = bpe.merges();
+        assert_eq!(merges.len(), 2);
+        assert_eq!(merges[0], ((b'a' as u32, b'b' as u32), 258));
+        assert_eq!(merges[1], ((258, 258), 259));
+
+        let ranks = bpe.get_mergeable_ranks();
+        assert_eq!(ranks.len(), 256 + 2);
+        assert!(
+            ranks
+                .iter()
+                .all(|(bytes, id)| *id != 256 && *id != 257 && bytes != b"<pad>")
+        );
+        assert!(ranks.windows(2).all(|w| w[0].1 < w[1].1));
+        assert_eq!(ranks.last(), Some(&(b"abab".to_vec(), 259)));
     }
 }
