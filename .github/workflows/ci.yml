@@ -57,7 +57,16 @@ jobs:
       - name: Check Rust formatting
         run: cargo +stable fmt --all --check
 
-      - name: Lint Rust
+      - name: Check Rust feature combinations
+        run: |
+          cargo +stable check --no-default-features --all-targets
+          cargo +stable check --no-default-features --features mimalloc --all-targets
+          cargo +stable check --no-default-features --features python --all-targets
+
+      - name: Lint Rust (no default features)
+        run: cargo +stable clippy --no-default-features --all-targets -- -D warnings
+
+      - name: Lint Rust (all features)
         run: cargo +stable clippy --all-targets --all-features -- -D warnings
       - name: Install cargo-udeps
         run: cargo +stable install cargo-udeps --locked
@@ -65,7 +74,10 @@ jobs:
       - name: Check for unused Rust dependencies
         run: cargo +nightly udeps --all-targets --all-features
 
-      - name: Run Rust tests
+      - name: Run Rust tests (no default features)
+        run: cargo +stable test --no-default-features
+
+      - name: Run Rust tests (all features)
         run: cargo +stable test --all-features
 
   python:

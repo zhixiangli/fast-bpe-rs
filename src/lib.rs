@@ -1,33 +1,86 @@
-//! Crate entry point for the Rust library and Python extension module.
+//! Fast byte-level Byte Pair Encoding (BPE) tokenizer trainer and encoder.
+//!
+//! By default, `fast-bpe-rs` builds as a pure-Rust library with no Python dependency and without
+//! registering a global allocator, making it safe to embed in downstream Rust crates and binaries.
+//!
+//! # Quick Start
+//!
+//! ```rust
+//! use fast_bpe_rs::BPE;
+//!
+//! let mut bpe = BPE::default();
+//! bpe.train(258, ["banana banana", "banana split"]);
+//!
+//! let ids = bpe.encode("banana");
+//! assert_eq!(bpe.decode(ids), b"banana");
+//! ```
+//!
+//! # Split Patterns and Special Tokens
+//!
+//! Pass `None` to [`BPE::new`] (or call [`BPE::default`]) to use [`BPE::DEFAULT_SPLIT_PATTERN`],
+//! a GPT-style regex that preserves whitespace. Special tokens are matched literally (longest
+//! match first), require unique IDs `>= 256`, and never merge with surrounding text:
+//!
+//! ```rust
+//! use fast_bpe_rs::BPE;
+//!
+//! let bpe = BPE::new(Some(r"(?s).+"), Some([("<eos>", 900_u32)]))
+//!     .expect("valid configuration");
+//! assert_eq!(bpe.encode("hi<eos>"), vec![b'h' as u32, b'i' as u32, 900]);
+//! ```
+//!
+//! # Cargo Features
+//!
+//! - `python`: Enables the PyO3 bindings (`PyBPE` and the `fast_bpe_rs` extension module) and
+//!   `pyo3-log`. Disabled by default.
+//! - `mimalloc`: Registers `mimalloc` (v3) as `#[global_allocator]`. Disabled by default so
+//!   downstream Rust consumers keep control of their allocator; enabled for Python wheels via
+//!   `pyproject.toml`.
+//! - `arrow`: Enables zero-copy PyArrow `Array` / `ChunkedArray` training (`train_arrow`). Implies
+//!   `python`. Disabled by default.
 
 mod bpe;
 mod error;
 mod merge_candidate_buckets;
 mod merge_sequence;
+#[cfg(feature = "python")]
 mod python;
 mod types;
 
 pub use crate::bpe::BPE;
 pub use crate::error::BPEError;
+#[cfg(feature = "python")]
 pub use crate::python::PyBPE;
 
-use mimalloc::MiMalloc;
-use pyo3::prelude::*;
-
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Registers the `fast_bpe_rs` Python module and exposes the `BPE` class.
-#[pymodule]
-fn fast_bpe_rs(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
+#[cfg(feature = "python")]
+#[pyo3::pymodule]
+fn fast_bpe_rs(
+    _py: pyo3::Python<'_>,
+    module: &pyo3::Bound<'_, pyo3::types::PyModule>,
+) -> pyo3::PyResult<()> {
+    use pyo3::types::PyModuleMethods;
+
     let _ = pyo3_log::try_init();
     module.add_class::<PyBPE>()?;
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(not(feature = "python"), doctest))]
+/// ```compile_fail,E0432
+/// use fast_bpe_rs::PyBPE;
+/// ```
+#[allow(dead_code)]
+fn _pybpe_is_not_exported_without_python_feature() {}
+
+#[cfg(all(test, feature = "python"))]
 mod tests {
     use super::*;
+    use pyo3::prelude::*;
 
     /// Ensures the embedded Python interpreter is initialized before using PyO3 APIs.
     fn prepare_python() {
