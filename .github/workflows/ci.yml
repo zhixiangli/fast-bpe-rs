@@ -2,6 +2,11 @@ name: CI
 
 on:
   pull_request:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
   push:
     branches:
       - main
@@ -12,25 +17,19 @@ permissions:
 jobs:
   conventional-commits:
     name: Conventional Commits
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "20"
-
-      - name: Lint commit messages
-        run: |
-          npx --yes --package @commitlint/cli --package @commitlint/config-conventional commitlint --config commitlint.config.cjs --from "${{ github.event.pull_request.base.sha || github.event.before }}" --to "${{ github.sha }}" --verbose
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   rust:
     name: Rust checks
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
 
     steps:
@@ -71,6 +70,7 @@ jobs:
 
   python:
     name: Python checks (Python ${{ matrix.python-version }})
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -112,6 +112,7 @@ jobs:
 
   package:
     name: Package checks
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
 
     steps:
