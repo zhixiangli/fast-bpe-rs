@@ -1,6 +1,6 @@
 [package]
 name = "fast-bpe-rs"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Fast byte-level BPE tokenizer trainer in Rust & Python with zero-copy PyArrow input and tiktoken-compatible merge export."
