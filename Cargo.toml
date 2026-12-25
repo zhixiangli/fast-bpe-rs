@@ -6,8 +6,12 @@ rust-version = "1.85"
 description = "Fast Byte Pair Encoding (BPE) tokenizer with Python bindings powered by PyO3."
 readme = "README.md"
 license = "Apache-2.0"
-keywords = ["bpe", "tokenizer", "python", "pyo3", "nlp"]
+homepage = "https://github.com/zhixiangli/fast-bpe-rs"
+repository = "https://github.com/zhixiangli/fast-bpe-rs"
+documentation = "https://docs.rs/fast-bpe-rs"
+keywords = ["bpe", "tokenizer", "llm", "nlp", "tokenization"]
 categories = ["algorithms", "text-processing"]
+include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [lib]
 name = "fast_bpe_rs"

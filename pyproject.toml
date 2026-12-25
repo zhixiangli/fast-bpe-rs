@@ -8,9 +8,9 @@ dynamic = ["version"]
 description = "Fast Byte Pair Encoding (BPE) tokenizer with Python bindings powered by PyO3."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
 authors = [{ name = "fast-bpe-rs contributors" }]
-keywords = ["bpe", "nlp", "pyo3", "rust", "tokenizer"]
+keywords = ["bpe", "byte-pair-encoding", "tokenizer", "tokenization", "llm", "nlp", "tiktoken", "arrow", "pyarrow", "rust"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
@@ -21,11 +21,20 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Topic :: Text Processing :: Linguistic",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/zhixiangli/fast-bpe-rs"
+Repository = "https://github.com/zhixiangli/fast-bpe-rs"
+Issues = "https://github.com/zhixiangli/fast-bpe-rs/issues"
+Changelog = "https://github.com/zhixiangli/fast-bpe-rs/blob/main/CHANGELOG.md"
+Documentation = "https://docs.rs/fast-bpe-rs"
 
 [project.optional-dependencies]
 arrow = ["pyarrow>=14.0"]
