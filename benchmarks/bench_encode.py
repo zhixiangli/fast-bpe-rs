@@ -250,7 +250,10 @@ def _build_adapter(
             _Adapter(
                 version=version,
                 input_format="self-trained",
-                notes=f"self-trained (cannot load external vocab); {batch_note}",
+                notes=(
+                    f"self-trained (cannot load external vocab); {batch_note}; "
+                    "RSS includes setup train"
+                ),
                 shared_vocab=False,
                 encode_one=tok.encode,
                 encode_batch=batch_fn,

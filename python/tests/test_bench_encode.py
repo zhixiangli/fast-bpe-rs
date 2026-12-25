@@ -226,3 +226,55 @@ def test_bench_encode_warmup_zero_and_fast_bpe_import_failure(tmp_path: Path) ->
     report = json.loads(json_path.read_text(encoding="utf-8"))
     by_lib = {r["library"]: r for r in report["operations"]["encode"]["results"]}
     assert by_lib["fast-bpe-rs"]["status"] == "error"
+
+
+def test_bench_encode_rustbpe_notes_disclose_rss_includes_setup_train(
+    tmp_path: Path,
+) -> None:
+    model_dir = tmp_path / "model"
+    _prepare_model(model_dir)
+    (model_dir / "train.jsonl").write_text('"hello world"\n', encoding="utf-8")
+
+    stub_dir = tmp_path / "stub_rss"
+    stub_dir.mkdir()
+    (stub_dir / "sitecustomize.py").write_text(
+        "import sys, types\n"
+        "mod = types.ModuleType('rustbpe')\n"
+        "class Tokenizer:\n"
+        "    def train_from_iterator(self, it, vocab_size, pattern=None): list(it)\n"
+        "    def encode(self, text): return list(text.encode('utf-8'))\n"
+        "    def batch_encode(self, texts): return [self.encode(t) for t in texts]\n"
+        "    def decode(self, ids): return bytes(ids).decode('utf-8')\n"
+        "mod.Tokenizer = Tokenizer\n"
+        "sys.modules['rustbpe'] = mod\n",
+        encoding="utf-8",
+    )
+    json_path = tmp_path / "results.json"
+    env = {**os.environ, "PYTHONPATH": str(stub_dir)}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(BENCH_SCRIPT),
+            "--model-dir",
+            str(model_dir),
+            "--warmup",
+            "0",
+            "--runs",
+            "1",
+            "--eval-max-docs",
+            "4",
+            "--libraries",
+            "rustbpe",
+            "--output-json",
+            str(json_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(json_path.read_text(encoding="utf-8"))
+    row = report["operations"]["encode"]["results"][0]
+    assert row["status"] == "ok", row
+    assert "RSS includes setup train" in (row["notes"] or "")
