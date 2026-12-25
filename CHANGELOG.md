@@ -40,7 +40,7 @@
 
 * reduce Python-to-Rust training overhead in PyO3 wrapper ([#138](https://github.com/zhixiangli/fast-bpe-rs/issues/138)) ([3b89b18](https://github.com/zhixiangli/fast-bpe-rs/commit/3b89b18bd2b4f04d4e3611dd5215ca4cba279671))
 
-## [0.5.0](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.4.5...v0.5.0) (2026-04-05)
+## [0.5.0](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.4.4...v0.5.0) (2026-04-05)
 
 
 ### Features
@@ -77,7 +77,7 @@
 * use FxHashMap for BPE state and reserve train capacities ([#124](https://github.com/zhixiangli/fast-bpe-rs/issues/124)) ([50602db](https://github.com/zhixiangli/fast-bpe-rs/commit/50602db8a82ccab6d249139461cbc98f59fac54a))
 * use hashmap buckets for token-pair frequency index ([#115](https://github.com/zhixiangli/fast-bpe-rs/issues/115)) ([85cdd5d](https://github.com/zhixiangli/fast-bpe-rs/commit/85cdd5dced887117fb4666149e3e7c3d5c360722))
 
-## [0.4.5](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.4.4...v0.4.5) (2026-04-05)
+## [0.4.5](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.4.4...4693ef5) (2026-04-05)
 
 
 ### Bug Fixes
