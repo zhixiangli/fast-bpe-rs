@@ -37,6 +37,18 @@ enum Segment<'a> {
     Special(&'a str),
 }
 
+/// Controls which configured special tokens are recognized as atomic tokens during encoding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AllowedSpecial {
+    /// Ignore all special tokens and encode their literal text as ordinary bytes.
+    None,
+    /// Recognize every configured special token.
+    #[default]
+    All,
+    /// Recognize only the listed special tokens (names not configured on the model are ignored).
+    Only(HashSet<String>),
+}
+
 /// Byte Pair Encoding model with optional special-token support.
 ///
 /// The core design treats each tokenized chunk as a mutable linked structure (`MergeSequence`) and tracks
@@ -299,25 +311,39 @@ impl BPE {
         })
     }
 
-    /// Builds an alternation regex that matches special tokens from longest to shortest.
+    /// Builds an alternation regex matching literal tokens from longest to shortest.
     ///
     /// Ordering by length prevents a short token like `<e>` from stealing the prefix of a longer
     /// token like `<eos>`.
-    fn build_special_token_pattern(special_tokens: &FxHashMap<String, TokenId>) -> Option<String> {
-        if special_tokens.is_empty() {
+    fn build_alternation_pattern<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let mut tokens: Vec<&str> = tokens.into_iter().collect();
+        if tokens.is_empty() {
             return None;
         }
+        tokens.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        Some(tokens.into_iter().map(escape).collect::<Vec<_>>().join("|"))
+    }
 
-        let mut special_tokens: Vec<_> = special_tokens.keys().collect();
-        special_tokens
-            .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-        Some(
-            special_tokens
-                .into_iter()
-                .map(|token| escape(token))
-                .collect::<Vec<_>>()
-                .join("|"),
-        )
+    fn build_special_token_pattern(special_tokens: &FxHashMap<String, TokenId>) -> Option<String> {
+        Self::build_alternation_pattern(special_tokens.keys().map(String::as_str))
+    }
+
+    fn resolve_special_pattern(&self, allowed_special: &AllowedSpecial) -> Option<Cow<'_, Regex>> {
+        match allowed_special {
+            AllowedSpecial::None => None,
+            AllowedSpecial::All => self.special_split_pattern.as_ref().map(Cow::Borrowed),
+            AllowedSpecial::Only(allowed) => {
+                let pattern = Self::build_alternation_pattern(
+                    self.special_tokens
+                        .keys()
+                        .filter(|token| allowed.contains(token.as_str()))
+                        .map(String::as_str),
+                )?;
+                Some(Cow::Owned(
+                    Regex::new(&pattern).expect("escaped special token regex should be valid"),
+                ))
+            }
+        }
     }
 
     /// Updates token-id-pair frequency and location indexes after one local topology change.
@@ -671,7 +697,59 @@ impl BPE {
     ///   +--> some: splice token-id pair and rescan merge_sequence
     /// ```
     pub fn encode(&self, doc: impl AsRef<str>) -> Vec<TokenId> {
-        let mut merge_sequences = self.split(doc);
+        self.encode_with_special_pattern(doc.as_ref(), self.special_split_pattern.as_ref())
+    }
+
+    /// Encodes text as ordinary input, ignoring all configured special tokens.
+    pub fn encode_ordinary(&self, doc: impl AsRef<str>) -> Vec<TokenId> {
+        self.encode_with_special_pattern(doc.as_ref(), None)
+    }
+
+    /// Encodes text while recognizing only the special tokens permitted by `allowed_special`.
+    pub fn encode_with_special(
+        &self,
+        doc: impl AsRef<str>,
+        allowed_special: &AllowedSpecial,
+    ) -> Vec<TokenId> {
+        let special_pattern = self.resolve_special_pattern(allowed_special);
+        self.encode_with_special_pattern(doc.as_ref(), special_pattern.as_deref())
+    }
+
+    /// Encodes a batch of documents in parallel using Rayon, recognizing all configured special tokens.
+    pub fn encode_batch<S: AsRef<str> + Sync>(&self, docs: &[S]) -> Vec<Vec<TokenId>> {
+        docs.par_iter()
+            .map(|doc| {
+                self.encode_with_special_pattern(doc.as_ref(), self.special_split_pattern.as_ref())
+            })
+            .collect()
+    }
+
+    /// Encodes a batch of documents in parallel using Rayon, ignoring all configured special tokens.
+    pub fn encode_ordinary_batch<S: AsRef<str> + Sync>(&self, docs: &[S]) -> Vec<Vec<TokenId>> {
+        docs.par_iter()
+            .map(|doc| self.encode_with_special_pattern(doc.as_ref(), None))
+            .collect()
+    }
+
+    /// Encodes a batch of documents in parallel using Rayon with the given special-token policy.
+    pub fn encode_batch_with_special<S: AsRef<str> + Sync>(
+        &self,
+        docs: &[S],
+        allowed_special: &AllowedSpecial,
+    ) -> Vec<Vec<TokenId>> {
+        let special_pattern = self.resolve_special_pattern(allowed_special);
+        let special_ref = special_pattern.as_deref();
+        docs.par_iter()
+            .map(|doc| self.encode_with_special_pattern(doc.as_ref(), special_ref))
+            .collect()
+    }
+
+    fn encode_with_special_pattern(
+        &self,
+        doc: &str,
+        special_split_pattern: Option<&Regex>,
+    ) -> Vec<TokenId> {
+        let mut merge_sequences = self.split_with_special_pattern(doc, special_split_pattern);
         let mut encoded = Vec::new();
 
         for merge_sequence in &mut merge_sequences {
@@ -717,6 +795,7 @@ impl BPE {
     /// Special tokens act like pre-tokenized islands. Everything between them is split by the
     /// normal regex, but the special-token literals themselves become single-node merge_sequences so they
     /// never merge with surrounding text.
+    #[cfg(test)]
     fn split(&self, doc: impl AsRef<str>) -> Vec<MergeSequence> {
         self.split_with_special_pattern(doc.as_ref(), self.special_split_pattern.as_ref())
     }
@@ -1223,5 +1302,73 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(taken.len(), 64);
         assert_eq!(taken, expected);
+    }
+
+    #[test]
+    fn encode_ordinary_ignores_configured_special_tokens() {
+        let mut bpe = BPE::new(Some("(?s).+"), Some([("<pad>", 600), ("<eos>", 601)]))
+            .expect("valid config should construct");
+        bpe.train(257, ["a<pad>a"]);
+
+        let ordinary = bpe.encode_ordinary("a<pad><eos>a");
+        assert!(!ordinary.contains(&600));
+        assert!(!ordinary.contains(&601));
+        assert_eq!(bpe.decode(ordinary), b"a<pad><eos>a");
+    }
+
+    #[test]
+    fn encode_with_special_respects_all_none_and_only_sets() {
+        let bpe = BPE::new(Some("(?s).+"), Some([("<pad>", 600), ("<eos>", 601)]))
+            .expect("valid config should construct");
+
+        assert_eq!(
+            bpe.encode_with_special("x<pad><eos>y", &AllowedSpecial::All),
+            vec![b'x' as u32, 600, 601, b'y' as u32]
+        );
+        assert_eq!(
+            bpe.encode_with_special("x<pad><eos>y", &AllowedSpecial::None),
+            bpe.encode_ordinary("x<pad><eos>y")
+        );
+
+        let only_pad = AllowedSpecial::Only(HashSet::from([
+            "<pad>".to_owned(),
+            "<unconfigured>".to_owned(),
+        ]));
+        let encoded = bpe.encode_with_special("x<pad><eos><unconfigured>y", &only_pad);
+        assert!(encoded.contains(&600));
+        assert!(!encoded.contains(&601));
+        assert_eq!(bpe.decode(encoded), b"x<pad><eos><unconfigured>y");
+    }
+
+    #[test]
+    fn encode_batch_matches_single_document_encoding_in_order() {
+        let mut bpe = BPE::new(Some(r"(?s).+"), Some([("<eos>", 700), ("<pad>", 701)]))
+            .expect("valid config should construct");
+        bpe.train(260, ["banana banana", "bandana banana"]);
+        let docs = [
+            "banana",
+            "banana<eos><pad>",
+            "",
+            "<pad>bandana<eos>",
+            "banana banana",
+        ];
+
+        assert_eq!(
+            bpe.encode_batch(&docs),
+            docs.iter().map(|doc| bpe.encode(doc)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bpe.encode_ordinary_batch(&docs),
+            docs.iter()
+                .map(|doc| bpe.encode_ordinary(doc))
+                .collect::<Vec<_>>()
+        );
+        let only_eos = AllowedSpecial::Only(HashSet::from(["<eos>".to_owned()]));
+        assert_eq!(
+            bpe.encode_batch_with_special(&docs, &only_eos),
+            docs.iter()
+                .map(|doc| bpe.encode_with_special(doc, &only_eos))
+                .collect::<Vec<_>>()
+        );
     }
 }

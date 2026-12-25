@@ -47,7 +47,7 @@ mod merge_sequence;
 mod python;
 mod types;
 
-pub use crate::bpe::BPE;
+pub use crate::bpe::{AllowedSpecial, BPE};
 pub use crate::error::BPEError;
 #[cfg(feature = "python")]
 pub use crate::python::PyBPE;

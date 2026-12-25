@@ -1,10 +1,10 @@
-use crate::bpe::BPE;
+use crate::bpe::{AllowedSpecial, BPE};
 use crate::types::TokenId;
-use pyo3::exceptions::{PyUnicodeDecodeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::PyBytes;
-use std::collections::HashMap;
+use pyo3::types::{PyBytes, PyFrozenSet, PySet, PyString};
+use std::collections::{HashMap, HashSet};
 
 #[cfg(feature = "arrow")]
 use arrow::array::{Array, ArrayRef, AsArray, make_array};
@@ -12,6 +12,38 @@ use arrow::array::{Array, ArrayRef, AsArray, make_array};
 use arrow::datatypes::DataType;
 #[cfg(feature = "arrow")]
 use arrow::pyarrow::FromPyArrow;
+
+fn parse_allowed_special(
+    py: Python<'_>,
+    value: Option<&Bound<'_, PyAny>>,
+) -> PyResult<AllowedSpecial> {
+    let Some(obj) = value else {
+        return Ok(AllowedSpecial::All);
+    };
+    if let Ok(text) = obj.cast::<PyString>() {
+        return match text.to_str()? {
+            "all" => Ok(AllowedSpecial::All),
+            "none" => Ok(AllowedSpecial::None),
+            _ => Err(PyValueError::new_err(
+                "allowed_special must be 'all', 'none', or a set of strings",
+            )),
+        };
+    }
+    if obj.is_instance_of::<PySet>() || obj.is_instance_of::<PyFrozenSet>() {
+        return Ok(AllowedSpecial::Only(obj.extract::<HashSet<String>>()?));
+    }
+    let abc_set = py.import("collections.abc")?.getattr("Set")?;
+    if obj.is_instance(&abc_set)? {
+        let mut allowed = HashSet::new();
+        for item in obj.try_iter()? {
+            allowed.insert(item?.extract::<String>()?);
+        }
+        return Ok(AllowedSpecial::Only(allowed));
+    }
+    Err(PyTypeError::new_err(
+        "allowed_special must be 'all', 'none', or a set of strings",
+    ))
+}
 
 /// Thin PyO3 wrapper that exposes [`BPE`] to Python callers.
 #[pyclass(name = "BPE")]
@@ -107,9 +139,38 @@ impl PyBPE {
         Ok(())
     }
 
-    /// Encodes a string into token ids.
-    fn encode(&self, doc: &str) -> Vec<TokenId> {
-        self.inner.encode(doc)
+    /// Encodes a string into token ids while releasing the GIL.
+    #[pyo3(signature = (doc, allowed_special=None))]
+    fn encode(
+        &self,
+        py: Python<'_>,
+        doc: &str,
+        allowed_special: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<TokenId>> {
+        let allowed = parse_allowed_special(py, allowed_special)?;
+        Ok(py.detach(|| self.inner.encode_with_special(doc, &allowed)))
+    }
+
+    /// Encodes a string as ordinary text, ignoring all special tokens, while releasing the GIL.
+    fn encode_ordinary(&self, py: Python<'_>, doc: &str) -> Vec<TokenId> {
+        py.detach(|| self.inner.encode_ordinary(doc))
+    }
+
+    /// Encodes a sequence of strings in parallel using Rayon while releasing the GIL.
+    #[pyo3(signature = (docs, allowed_special=None))]
+    fn encode_batch(
+        &self,
+        py: Python<'_>,
+        docs: Vec<PyBackedStr>,
+        allowed_special: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<Vec<TokenId>>> {
+        let allowed = parse_allowed_special(py, allowed_special)?;
+        Ok(py.detach(|| self.inner.encode_batch_with_special(&docs, &allowed)))
+    }
+
+    /// Encodes a sequence of strings as ordinary text in parallel using Rayon while releasing the GIL.
+    fn encode_ordinary_batch(&self, py: Python<'_>, docs: Vec<PyBackedStr>) -> Vec<Vec<TokenId>> {
+        py.detach(|| self.inner.encode_ordinary_batch(&docs))
     }
 
     /// Decodes token ids into raw Python `bytes`.
@@ -138,7 +199,6 @@ impl PyBPE {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::types::PyString;
 
     /// Ensures the embedded Python interpreter is initialized before using PyO3 APIs.
     fn prepare_python() {
@@ -179,10 +239,12 @@ mod tests {
         let mut bpe = PyBPE::py_new("(?s).+", None).expect("valid regex should construct");
         bpe.train_from_docs(257, ["abab"].into_iter());
 
-        assert_eq!(bpe.encode("abab"), vec![256, 256]);
-
         prepare_python();
         Python::attach(|py| {
+            assert_eq!(
+                bpe.encode(py, "abab", None).expect("encode should succeed"),
+                vec![256, 256]
+            );
             let decoded = bpe.decode(py, vec![256, 256]);
             assert_eq!(decoded.as_bytes(), b"abab");
 
@@ -211,13 +273,13 @@ mod tests {
         .expect("valid regex should construct");
         bpe.train_from_docs(605, ["a<pad>a"].into_iter());
 
-        assert_eq!(
-            bpe.encode("a<pad><eos>a"),
-            vec![b'a' as u32, 600, 601, b'a' as u32]
-        );
-
         prepare_python();
         Python::attach(|py| {
+            assert_eq!(
+                bpe.encode(py, "a<pad><eos>a", None)
+                    .expect("encode should succeed"),
+                vec![b'a' as u32, 600, 601, b'a' as u32]
+            );
             let decoded = bpe.decode(py, vec![600, 601]);
             assert_eq!(decoded.as_bytes(), b"<pad><eos>");
         });
