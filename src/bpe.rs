@@ -18,18 +18,18 @@ use std::time::Instant;
 #[derive(Debug)]
 struct WeightedMergeSequence {
     merge_sequence: MergeSequence,
-    frequency: u32,
+    frequency: u64,
 }
 
 #[derive(Debug, Default)]
 struct TokenIdPairInfo {
-    count: u32,
+    count: u64,
     occurrences: TokenIdPairOccurrences,
 }
 
 #[derive(Debug, Default)]
 struct BucketUpdateBatch {
-    original_counts: FxHashMap<TokenIdPair, u32>,
+    original_counts: FxHashMap<TokenIdPair, u64>,
 }
 
 enum Segment<'a> {
@@ -67,10 +67,10 @@ enum Segment<'a> {
 /// ```
 #[derive(Debug)]
 pub struct BPE {
-    /// Source pattern used to build worker-local split regexes.
-    split_pattern_source: String,
-    /// Source pattern used to build worker-local special-token regexes.
-    special_split_pattern_source: Option<String>,
+    /// Compiled regex used to split regular text segments into mergeable chunks.
+    split_pattern: Regex,
+    /// Compiled regex matching all configured special tokens longest-first, if any.
+    special_split_pattern: Option<Regex>,
     /// Mapping from literal special-token text to the externally-visible token id.
     special_tokens: FxHashMap<String, TokenId>,
     /// Vocabulary entries materialized as raw bytes for decode/inspection.
@@ -109,10 +109,10 @@ impl BPE {
             .map(|matched| matched.as_str())
     }
 
-    fn for_each_segment_between_specials(
-        doc: &str,
+    fn for_each_segment_between_specials<'doc>(
+        doc: &'doc str,
         special_split_pattern: Option<&Regex>,
-        mut on_segment: impl FnMut(Segment<'_>),
+        mut on_segment: impl FnMut(Segment<'doc>),
     ) {
         let mut cursor = 0;
         if let Some(special_split_pattern) = special_split_pattern {
@@ -150,7 +150,7 @@ impl BPE {
 
         #[inline]
         fn count_chunk<'doc>(
-            counts: &mut HbHashMap<BorrowedSplitChunk<'doc>, u32, FxBuildHasher>,
+            counts: &mut HbHashMap<BorrowedSplitChunk<'doc>, u64, FxBuildHasher>,
             chunk_bytes: BorrowedSplitChunk<'doc>,
         ) {
             *counts.entry(chunk_bytes).or_default() += 1;
@@ -159,71 +159,31 @@ impl BPE {
         let docs: Vec<Cow<'a, str>> = docs.into_iter().map(Into::into).collect();
         docs.par_iter()
             .fold(
-                || {
-                    (
-                        HbHashMap::<BorrowedSplitChunk<'_>, u32, FxBuildHasher>::default(),
-                        Regex::new(&self.split_pattern_source)
-                            .expect("split regex source should remain valid"),
-                        self.special_split_pattern_source.as_ref().map(|pattern| {
-                            Regex::new(pattern)
-                                .expect("special token regex source should remain valid")
-                        }),
-                    )
-                },
-                |(mut local_counts, split_pattern, special_split_pattern), doc| {
-                    let mut cursor = 0usize;
-                    if let Some(special_split_pattern) = special_split_pattern.as_ref() {
-                        for matched in
-                            special_split_pattern
-                                .find_iter(doc.as_ref())
-                                .map(|matched| {
-                                    matched.expect("special token regex evaluation should succeed")
-                                })
-                        {
-                            for chunk_match in split_pattern
-                                .find_iter(&doc[cursor..matched.start()])
-                                .map(|chunk_match| {
-                                    chunk_match.expect("split regex evaluation should succeed")
-                                })
-                            {
-                                count_chunk(&mut local_counts, chunk_match.as_str().as_bytes());
+                HbHashMap::<BorrowedSplitChunk<'_>, u64, FxBuildHasher>::default,
+                |mut local_counts, doc| {
+                    Self::for_each_segment_between_specials(
+                        doc.as_ref(),
+                        self.special_split_pattern.as_ref(),
+                        |segment| {
+                            if let Segment::Regular(segment) = segment {
+                                for chunk in Self::split_matches(&self.split_pattern, segment) {
+                                    count_chunk(&mut local_counts, chunk.as_bytes());
+                                }
                             }
-                            cursor = matched.end();
-                        }
-                    }
-                    for chunk_match in split_pattern.find_iter(&doc[cursor..]).map(|chunk_match| {
-                        chunk_match.expect("split regex evaluation should succeed")
-                    }) {
-                        count_chunk(&mut local_counts, chunk_match.as_str().as_bytes());
-                    }
-                    (local_counts, split_pattern, special_split_pattern)
+                        },
+                    );
+                    local_counts
                 },
             )
             .reduce(
-                || {
-                    (
-                        HbHashMap::<BorrowedSplitChunk<'_>, u32, FxBuildHasher>::default(),
-                        Regex::new(&self.split_pattern_source)
-                            .expect("split regex source should remain valid"),
-                        self.special_split_pattern_source.as_ref().map(|pattern| {
-                            Regex::new(pattern)
-                                .expect("special token regex source should remain valid")
-                        }),
-                    )
-                },
-                |(mut global_counts, global_split_pattern, global_special_split_pattern),
-                 (local_counts, _, _)| {
+                HbHashMap::<BorrowedSplitChunk<'_>, u64, FxBuildHasher>::default,
+                |mut global_counts, local_counts| {
                     for (chunk, frequency) in local_counts {
                         *global_counts.entry(chunk).or_default() += frequency;
                     }
-                    (
-                        global_counts,
-                        global_split_pattern,
-                        global_special_split_pattern,
-                    )
+                    global_counts
                 },
             )
-            .0
             .into_iter()
             .map(|(chunk, frequency)| WeightedMergeSequence {
                 merge_sequence: MergeSequence::new(chunk),
@@ -238,12 +198,12 @@ impl BPE {
     /// pass with one bucket insertion per unique token-id pair.
     fn build_initial_token_id_pair_stats(
         merge_sequences: &[WeightedMergeSequence],
-    ) -> SeedMap<(u32, Vec<(MergeSequenceIndex, MergeNodeSlot)>)> {
+    ) -> SeedMap<(u64, Vec<(MergeSequenceIndex, MergeNodeSlot)>)> {
         merge_sequences
             .par_iter()
             .enumerate()
             .fold(
-                SeedMap::<(u32, Vec<(MergeSequenceIndex, MergeNodeSlot)>)>::default,
+                SeedMap::<(u64, Vec<(MergeSequenceIndex, MergeNodeSlot)>)>::default,
                 |mut local_token_id_pairs, (merge_sequence_index, weighted_merge_sequence)| {
                     let token_id_pair_capacity = weighted_merge_sequence
                         .merge_sequence
@@ -271,7 +231,7 @@ impl BPE {
                 },
             )
             .reduce(
-                SeedMap::<(u32, Vec<(MergeSequenceIndex, MergeNodeSlot)>)>::default,
+                SeedMap::<(u64, Vec<(MergeSequenceIndex, MergeNodeSlot)>)>::default,
                 |mut global_token_id_pairs, local_token_id_pairs| {
                     global_token_id_pairs.reserve(local_token_id_pairs.len());
                     for (token_id_pair, (count, mut occurrences)) in local_token_id_pairs {
@@ -297,10 +257,8 @@ impl BPE {
         split_pattern: Option<&str>,
         special_tokens: Option<impl IntoIterator<Item = (impl Into<String>, TokenId)>>,
     ) -> Result<Self, BPEError> {
-        let split_pattern_source = split_pattern
-            .unwrap_or(Self::DEFAULT_SPLIT_PATTERN)
-            .to_owned();
-        Regex::new(&split_pattern_source).map_err(BPEError::from)?;
+        let split_pattern = Regex::new(split_pattern.unwrap_or(Self::DEFAULT_SPLIT_PATTERN))
+            .map_err(BPEError::from)?;
         let mut vocab: FxHashMap<TokenId, Vec<u8>> = (0..BASE_VOCAB_SIZE)
             .map(|byte| (byte, vec![byte as u8]))
             .collect();
@@ -323,16 +281,15 @@ impl BPE {
             special_token_map.insert(token, token_id);
         }
 
-        let special_split_pattern_source = Self::build_special_token_pattern(&special_token_map);
-        special_split_pattern_source
+        let special_split_pattern = Self::build_special_token_pattern(&special_token_map)
             .as_deref()
             .map(Regex::new)
             .transpose()
             .map_err(BPEError::from)?;
 
         Ok(Self {
-            split_pattern_source,
-            special_split_pattern_source,
+            split_pattern,
+            special_split_pattern,
             special_tokens: special_token_map,
             vocab,
             merge_map: FxHashMap::default(),
@@ -393,19 +350,19 @@ impl BPE {
         token_id_pair: TokenIdPair,
         merge_sequence_index: MergeSequenceIndex,
         pos: MergeNodeSlot,
-        delta: i64,
+        delta: i128,
         bucket_update_batch: &mut BucketUpdateBatch,
     ) {
         let (old_count, new_count) = {
             let token_id_pair_info = self.token_id_pair_info.entry(token_id_pair).or_default();
             let old_count = token_id_pair_info.count;
-            let new_count_i64 = i64::from(old_count) + delta;
+            let new_count_i128 = i128::from(old_count) + delta;
             debug_assert!(
-                new_count_i64 >= 0,
+                new_count_i128 >= 0,
                 "token-id pair counts must stay non-negative"
             );
-            let new_count = u32::try_from(new_count_i64)
-                .expect("token-id pair counts must fit in u32 after adjustment");
+            let new_count = u64::try_from(new_count_i128)
+                .expect("token-id pair counts must fit in u64 after adjustment");
 
             token_id_pair_info.count = new_count;
             if delta > 0 {
@@ -464,10 +421,12 @@ impl BPE {
         token_id_pair: TokenIdPair,
     ) -> Vec<(MergeSequenceIndex, MergeNodeSlot)> {
         let removed_token_id_pair_info = self.token_id_pair_info.remove(&token_id_pair);
-        let token_id_pair_occurrences = removed_token_id_pair_info
-            .as_ref()
-            .map(|info| info.occurrences.iter().copied().collect())
-            .unwrap_or_default();
+        let mut token_id_pair_occurrences: Vec<(MergeSequenceIndex, MergeNodeSlot)> =
+            removed_token_id_pair_info
+                .as_ref()
+                .map(|info| info.occurrences.iter().copied().collect())
+                .unwrap_or_default();
+        token_id_pair_occurrences.sort_unstable();
 
         if let Some(token_id_pair_info) = removed_token_id_pair_info {
             self.merge_candidate_buckets.update_token_id_pair(
@@ -489,7 +448,7 @@ impl BPE {
         left_slot: MergeNodeSlot,
         bucket_update_batch: &mut BucketUpdateBatch,
     ) {
-        let frequency = i64::from(merge_sequences[merge_sequence_index].frequency);
+        let frequency = i128::from(merge_sequences[merge_sequence_index].frequency);
         let Some(left_node) =
             merge_sequences[merge_sequence_index].merge_sequence.slots[left_slot as usize]
         else {
@@ -680,7 +639,8 @@ impl BPE {
             self.flush_bucket_updates(bucket_update_batch);
         }
 
-        self.merge_sequences = merge_sequences;
+        drop(merge_sequences);
+        self.clear_training_buffers();
         let elapsed = train_started_at.elapsed();
         log::info!(
             "rust.bpe.train duration_s={:.6} vocab_size={} learned_merges={}",
@@ -758,36 +718,42 @@ impl BPE {
     /// normal regex, but the special-token literals themselves become single-node merge_sequences so they
     /// never merge with surrounding text.
     fn split(&self, doc: impl AsRef<str>) -> Vec<MergeSequence> {
-        self.split_impl(doc, true)
+        self.split_with_special_pattern(doc.as_ref(), self.special_split_pattern.as_ref())
     }
 
-    fn split_impl(&self, doc: impl AsRef<str>, include_special_tokens: bool) -> Vec<MergeSequence> {
-        let doc = doc.as_ref();
+    fn split_with_special_pattern(
+        &self,
+        doc: &str,
+        special_split_pattern: Option<&Regex>,
+    ) -> Vec<MergeSequence> {
         let mut merge_sequences = Vec::new();
-        let split_pattern =
-            Regex::new(&self.split_pattern_source).expect("split regex source should remain valid");
-        let special_split_pattern = self.special_split_pattern_source.as_ref().map(|pattern| {
-            Regex::new(pattern).expect("special token regex source should remain valid")
-        });
-
-        Self::for_each_segment_between_specials(doc, special_split_pattern.as_ref(), |segment| {
-            match segment {
+        Self::for_each_segment_between_specials(
+            doc,
+            special_split_pattern,
+            |segment| match segment {
                 Segment::Regular(segment) => {
                     merge_sequences.extend(
-                        Self::split_matches(&split_pattern, segment)
+                        Self::split_matches(&self.split_pattern, segment)
                             .map(|matched| MergeSequence::new(matched.as_bytes())),
                     );
                 }
                 Segment::Special(special) => {
-                    if include_special_tokens
-                        && let Some(&token_id) = self.special_tokens.get(special)
-                    {
+                    if let Some(&token_id) = self.special_tokens.get(special) {
                         merge_sequences.push(MergeSequence::from_token_id(token_id));
                     }
                 }
-            }
-        });
+            },
+        );
         merge_sequences
+    }
+
+    /// Releases training-only index buffers after a training run finishes.
+    fn clear_training_buffers(&mut self) {
+        self.merge_sequences.clear();
+        self.merge_sequences.shrink_to_fit();
+        self.merge_candidate_buckets.clear();
+        self.token_id_pair_info.clear();
+        self.token_id_pair_info.shrink_to_fit();
     }
 
     /// Clears all learned merges while preserving the immutable base vocabulary.
@@ -797,9 +763,7 @@ impl BPE {
             *token_id < BASE_VOCAB_SIZE || special_token_ids.contains(token_id)
         });
         self.merge_map.clear();
-        self.merge_sequences.clear();
-        self.merge_candidate_buckets.clear();
-        self.token_id_pair_info.clear();
+        self.clear_training_buffers();
     }
 }
 
@@ -815,20 +779,19 @@ mod tests {
     use super::*;
 
     fn split_chunks(bpe: &BPE, doc: &str) -> Vec<Box<[u8]>> {
-        let split_pattern =
-            Regex::new(&bpe.split_pattern_source).expect("split regex source should remain valid");
-        let special_split_pattern = bpe.special_split_pattern_source.as_ref().map(|pattern| {
-            Regex::new(pattern).expect("special token regex source should remain valid")
-        });
         let mut chunks = Vec::new();
-        BPE::for_each_segment_between_specials(doc, special_split_pattern.as_ref(), |segment| {
-            if let Segment::Regular(segment) = segment {
-                chunks.extend(
-                    BPE::split_matches(&split_pattern, segment)
-                        .map(|matched| matched.as_bytes().to_vec().into_boxed_slice()),
-                );
-            }
-        });
+        BPE::for_each_segment_between_specials(
+            doc,
+            bpe.special_split_pattern.as_ref(),
+            |segment| {
+                if let Segment::Regular(segment) = segment {
+                    chunks.extend(
+                        BPE::split_matches(&bpe.split_pattern, segment)
+                            .map(|matched| matched.as_bytes().to_vec().into_boxed_slice()),
+                    );
+                }
+            },
+        );
         chunks
     }
 
@@ -850,16 +813,16 @@ mod tests {
     fn train_aggregates_identical_chunks_and_weights_pair_counts() {
         let mut bpe = BPE::new(Some("\\S+"), None::<Vec<(String, TokenId)>>)
             .expect("valid regex should construct");
+        let sequences = bpe.build_training_merge_sequences(["the the", "the"]);
+        assert_eq!(sequences.len(), 1);
+        assert_eq!(sequences[0].frequency, 3);
+
         bpe.train(258, ["the the", "the"]);
 
-        assert_eq!(bpe.merge_sequences.len(), 1);
-        assert_eq!(bpe.merge_sequences[0].frequency, 3);
+        assert!(bpe.merge_sequences.is_empty());
         assert_eq!(bpe.vocab.get(&256), Some(&b"he".to_vec()));
         assert_eq!(bpe.vocab.get(&257), Some(&b"the".to_vec()));
-        assert!(
-            !bpe.token_id_pair_info
-                .contains_key(&(b't' as u32, b'h' as u32))
-        );
+        assert!(bpe.token_id_pair_info.is_empty());
         assert_eq!(bpe.encode("the the"), vec![257, 257]);
     }
 
@@ -1161,12 +1124,13 @@ mod tests {
         let mut bpe = BPE::new(Some("(?s).+"), None::<Vec<(String, TokenId)>>)
             .expect("valid regex should construct");
         let doc_count = 1_017;
-        let docs = std::iter::repeat_n("xy", doc_count);
+        let sequences = bpe.build_training_merge_sequences(std::iter::repeat_n("xy", doc_count));
+        assert_eq!(sequences.len(), 1);
+        assert_eq!(sequences[0].frequency as usize, doc_count);
 
-        bpe.train(257, docs);
+        bpe.train(257, std::iter::repeat_n("xy", doc_count));
 
-        assert_eq!(bpe.merge_sequences.len(), 1);
-        assert_eq!(bpe.merge_sequences[0].frequency as usize, doc_count);
+        assert!(bpe.merge_sequences.is_empty());
         assert_eq!(bpe.vocab.get(&256), Some(&b"xy".to_vec()));
     }
 
@@ -1202,5 +1166,62 @@ mod tests {
 
         assert!(bpe.encode("").is_empty());
         assert!(bpe.split("").is_empty());
+    }
+
+    #[test]
+    fn train_releases_training_buffers_after_completion() {
+        let mut bpe = BPE::new(Some(r"\S+"), None::<Vec<(String, TokenId)>>)
+            .expect("valid regex should construct");
+        bpe.train(258, ["the quick brown fox", "the quick blue fox"]);
+
+        assert!(bpe.merge_sequences.is_empty());
+        assert_eq!(bpe.merge_sequences.capacity(), 0);
+        assert!(bpe.token_id_pair_info.is_empty());
+        assert_eq!(bpe.token_id_pair_info.capacity(), 0);
+        assert!(bpe.merge_candidate_buckets.is_empty());
+    }
+
+    #[test]
+    fn train_merges_overlapping_runs_deterministically_left_to_right() {
+        let docs: Vec<String> = (0..64).map(|i| format!("aaab{i:02}")).collect();
+        let mut bpe = BPE::new(Some(r"\S+"), None::<Vec<(String, TokenId)>>)
+            .expect("valid regex should construct");
+        // Merge 256: (a, a) appears 2 * 64 = 128 times.
+        // Left-to-right turns every "aaabXX" into [256, a, b, X, X], so (256, a) and (a, b) each
+        // appear 64 times while (a, 256) appears 0 times. (a, b) < (256, a) by tie-break, so
+        // 257 is (a, b), leaving [256, 257, X, X] -> 258 is (256, 257).
+        bpe.train(259, docs.iter().map(String::as_str));
+
+        assert_eq!(bpe.vocab.get(&256), Some(&b"aa".to_vec()));
+        assert_eq!(bpe.vocab.get(&257), Some(&b"ab".to_vec()));
+        assert_eq!(bpe.vocab.get(&258), Some(&b"aaab".to_vec()));
+        assert_eq!(bpe.encode("aaa"), vec![256, b'a' as u32]);
+        assert_eq!(bpe.encode("aaaaa"), vec![256, 256, b'a' as u32]);
+    }
+
+    #[test]
+    fn take_token_id_pair_occurrences_returns_sorted_locations() {
+        let mut bpe = BPE::default();
+        let pair = (b'a' as u32, b'a' as u32);
+        let mut occurrences = TokenIdPairOccurrences::default();
+        for seq in 0..8 {
+            for slot in 0..8 {
+                occurrences.insert((seq, slot));
+            }
+        }
+        bpe.token_id_pair_info.insert(
+            pair,
+            TokenIdPairInfo {
+                count: occurrences.len() as u64,
+                occurrences,
+            },
+        );
+        bpe.merge_candidate_buckets.insert(64, pair);
+
+        let taken = bpe.take_token_id_pair_occurrences(pair);
+        let mut expected = taken.clone();
+        expected.sort_unstable();
+        assert_eq!(taken.len(), 64);
+        assert_eq!(taken, expected);
     }
 }
