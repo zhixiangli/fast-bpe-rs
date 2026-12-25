@@ -24,9 +24,9 @@ mimalloc = ["dep:mimalloc"]
 arrow = ["python", "dep:arrow"]
 
 [dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 rayon = "1.12.0"
-fancy-regex = "0.21.0"
+fancy-regex = "0.22.0"
 pyo3 = { version = "0.28.3", features = ["abi3-py310"], optional = true }
 hashbrown = "0.17.1"
 rustc-hash = "2.1.2"
@@ -38,7 +38,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
 name = "bpe_bench"
