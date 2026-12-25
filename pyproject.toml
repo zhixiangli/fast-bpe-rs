@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "fast-bpe-rs"
 dynamic = ["version"]
-description = "Fast Byte Pair Encoding (BPE) tokenizer with Python bindings powered by PyO3."
+description = "Fast byte-level BPE tokenizer trainer in Rust & Python with zero-copy PyArrow input and tiktoken-compatible merge export."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
