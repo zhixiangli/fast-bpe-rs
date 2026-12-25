@@ -13,6 +13,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import resource
 import statistics
 import subprocess
@@ -76,12 +77,63 @@ def pkg_version(dist_name: str) -> str | None:
         return None
 
 
+def pkg_version_or_git(dist_name: str, module: Any) -> str | None:
+    """Return installed dist version, falling back to git SHA for source clones."""
+    version = pkg_version(dist_name)
+    if version is not None:
+        return version
+    mod_file = getattr(module, "__file__", None)
+    if not mod_file:
+        return None
+    repo_dir = Path(mod_file).resolve().parent.parent
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short=12", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return f"git-{sha}" if sha else None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def peak_rss_mb() -> float:
+    """Return process peak RSS in MiB without inheriting pre-exec parent RSS.
+
+    On Linux, ``ru_maxrss`` can retain a forked parent's high-water mark across
+    ``execve``; reading ``max(VmHWM, VmRSS)`` from ``/proc/self/status`` reflects
+    only the current address space.
+    """
+    if sys.platform.startswith("linux"):
+        status_path = Path("/proc/self/status")
+        if status_path.is_file():
+            best_kib = 0.0
+            for line in status_path.read_text(errors="replace").splitlines():
+                if line.startswith(("VmHWM:", "VmRSS:")):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            best_kib = max(best_kib, float(parts[1]))
+                        except ValueError:
+                            pass
+            if best_kib > 0.0:
+                return best_kib / 1024.0
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # macOS reports bytes; Linux reports KiB.
     if sys.platform == "darwin":
         return rss / (1024 * 1024)
     return rss / 1024
+
+
+def onig_compatible_pattern(pattern: str) -> str:
+    """Rewrite possessive ``{m,n}+`` quantifiers to ``{m,n}`` for Oniguruma.
+
+    Oniguruma (used by Hugging Face ``tokenizers``) parses ``{1,3}+`` as
+    ``({1,3})+`` (matching arbitrarily long digit runs) rather than possessive
+    ``{1,3}``. Stripping the trailing ``+`` yields identical splits to
+    ``fancy-regex`` and Python ``regex``.
+    """
+    return re.sub(r"(\{\d+(?:,\d*)?\})\+", r"\1", pattern)
 
 
 def bytes_to_unicode() -> dict[int, str]:

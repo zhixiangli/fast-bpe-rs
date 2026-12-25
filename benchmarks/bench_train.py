@@ -186,13 +186,17 @@ def _run_worker(
                 "reason": "installed tokenizers version lacks Python BPE training",
             }
         docs = _common.load_jsonl(corpus_path)
+        onig_pattern = _common.onig_compatible_pattern(DEFAULT_SPLIT_PATTERN)
+        onig_note = (
+            "onig ({1,3}+->{1,3})" if onig_pattern != DEFAULT_SPLIT_PATTERN else "onig"
+        )
         try:
             start = time.perf_counter_ns()
             tokenizer = Tokenizer(models.BPE())
             tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
                 [
                     pre_tokenizers.Split(
-                        Regex(DEFAULT_SPLIT_PATTERN), behavior="isolated", invert=False
+                        Regex(onig_pattern), behavior="isolated", invert=False
                     ),
                     pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
                 ]
@@ -219,15 +223,18 @@ def _run_worker(
             "peak_rss_mb": _common.peak_rss_mb(),
             "input_format": "python list[str]",
             "actual_vocab_size": actual,
-            "notes": _format_vocab_note("onig; min_frequency=1", actual, vocab_size),
+            "notes": _format_vocab_note(
+                f"{onig_note}; min_frequency=1", actual, vocab_size
+            ),
         }
 
     if library == "minbpe":
         try:
+            import minbpe  # type: ignore[import-not-found]
             from minbpe import RegexTokenizer  # type: ignore[import-not-found]
         except ImportError as exc:
             return {"status": "skipped", "reason": str(exc)}
-        version = _common.pkg_version("minbpe")
+        version = _common.pkg_version_or_git("minbpe", minbpe)
         docs = _common.load_jsonl(corpus_path)
         sep_bytes = max(len(docs) - 1, 0)
         text = "\n".join(docs)
