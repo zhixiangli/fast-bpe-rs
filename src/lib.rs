@@ -29,6 +29,16 @@
 //! assert_eq!(bpe.encode("hi<eos>"), vec![b'h' as u32, b'i' as u32, 900]);
 //! ```
 //!
+//! # Persistence, Export, and Batch Encoding
+//!
+//! - Use [`BPE::save`] / [`BPE::load`] for complete versioned JSON serialization (split pattern,
+//!   special tokens, and learned merges).
+//! - Use [`BPE::save_tiktoken`] / [`BPE::load_tiktoken`] and [`BPE::get_mergeable_ranks`] for
+//!   `tiktoken`-compatible base64/rank export (excluding special tokens).
+//! - Use [`BPE::encode_ordinary`], [`BPE::encode_with_special`] (with [`AllowedSpecial`]), and
+//!   Rayon-backed [`BPE::encode_batch`] / [`BPE::encode_ordinary_batch`] /
+//!   [`BPE::encode_batch_with_special`] for multi-document encoding.
+//!
 //! # Cargo Features
 //!
 //! - `python`: Enables the PyO3 bindings (`PyBPE` and the `fast_bpe_rs` extension module) and

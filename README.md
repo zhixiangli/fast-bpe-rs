@@ -10,18 +10,16 @@
 
 English | [中文](README_zh.md)
 
-fast-bpe-rs is an Apache-2.0 Rust and Python library for byte-level Byte Pair Encoding (BPE) tokenizer training and tokenization, with zero-copy PyArrow string input and caller-defined special tokens.
+fast-bpe-rs is an Apache-2.0 Rust and Python library for byte-level Byte Pair Encoding (BPE) tokenizer training and tokenization, with zero-copy PyArrow string input, `tiktoken`-compatible merge export, and caller-defined special tokens.
 
-The repository currently exposes:
+The repository exposes:
 
-- a Rust `BPE` type via `fast_bpe_rs::BPE`
-- a Python `BPE` class via `from fast_bpe_rs import BPE`
-- training from Python strings with `train(...)`
-- training from PyArrow string arrays with `train_arrow(...)`
-- `encode(...)`, `decode(...)`, and `decode_to_string(...)`
+- a pure-Rust `BPE` type via `fast_bpe_rs::BPE` (no Python dependency or global allocator by default)
+- a typed Python `BPE` class via `from fast_bpe_rs import BPE` (with `fast_bpe_rs.pyi` and `py.typed`)
+- training from Python strings with `train(...)` and from PyArrow string arrays with `train_arrow(...)`
+- `encode(...)` (with `allowed_special`), `encode_ordinary(...)`, parallel `encode_batch(...)` / `encode_ordinary_batch(...)`, `decode(...)`, and `decode_to_string(...)`
 - caller-defined special tokens with fixed token IDs
-
-It does not currently expose a save/load or merge-export API.
+- inspection, versioned JSON `save(...)` / `load(...)`, and `tiktoken`-compatible `get_mergeable_ranks()`, `save_tiktoken(...)`, and `load_tiktoken(...)`
 
 ## Requirements
 
@@ -71,7 +69,7 @@ Here token `256` is the learned merge `b'an'` (ties break by lexicographically s
 
 ## Split Patterns
 
-In Python, `split_pattern` is required. Each regex match becomes its own chunk, and merges never cross chunk boundaries.
+In Python, `split_pattern` is optional and defaults to `BPE.DEFAULT_SPLIT_PATTERN` (also exported as `fast_bpe_rs.DEFAULT_SPLIT_PATTERN`) when omitted or `None`. Each regex match becomes its own chunk, and merges never cross chunk boundaries.
 
 Common choices:
 
@@ -93,6 +91,36 @@ bpe = BPE(GPT_SPLIT_PATTERN)
 ```
 
 The Rust API exposes this same pattern as `BPE::DEFAULT_SPLIT_PATTERN` and uses it by default in `BPE::default()` and `BPE::new(None, ...)`.
+
+## Persistence and `tiktoken` Export
+
+Save and reload the full tokenizer (split pattern, special tokens, and learned merges) as versioned JSON:
+
+```python
+from fast_bpe_rs import BPE
+
+bpe = BPE(special_tokens={"<|eos|>": 500})
+bpe.train(300, ["hello world " * 10])
+bpe.save("tokenizer.json")
+reloaded = BPE.load("tokenizer.json")
+```
+
+Export mergeable ranks directly to `tiktoken` (special tokens are kept separate):
+
+```python
+import tiktoken
+
+enc = tiktoken.Encoding(
+    name="custom",
+    pat_str=bpe.pattern(),
+    mergeable_ranks=bpe.get_mergeable_ranks(),
+    special_tokens=bpe.special_tokens(),
+)
+
+# Or write/read the standard base64 .tiktoken line format:
+bpe.save_tiktoken("tokenizer.tiktoken")
+from_tiktoken = BPE.load_tiktoken("tokenizer.tiktoken", special_tokens={"<|eos|>": 500})
+```
 
 ## Special Tokens
 
@@ -149,6 +177,12 @@ Behavior to know:
 
 ## Rust Quick Start
 
+By default, the Rust crate enables no optional features (pure Rust, no Python dependency, and no `#[global_allocator]`). Optional Cargo features:
+
+- `python`: enables PyO3 bindings (`PyBPE` and the `fast_bpe_rs` extension module) and `pyo3-log`
+- `mimalloc`: registers `mimalloc` v3 as `#[global_allocator]` (enabled for Python wheels via `pyproject.toml`)
+- `arrow`: enables `train_arrow(...)` zero-copy PyArrow input (implies `python`)
+
 ```rust
 use fast_bpe_rs::BPE;
 
@@ -175,29 +209,39 @@ let mut bpe = BPE::new(
 
 ## Public API
 
-Python:
+Python (ships with `fast_bpe_rs.pyi` and `py.typed` type markers):
 
-- `BPE(split_pattern, special_tokens=None)`
+- `BPE(split_pattern=None, special_tokens=None)` (`BPE.DEFAULT_SPLIT_PATTERN` / `DEFAULT_SPLIT_PATTERN`)
 - `train(vocab_size, docs)`
 - `train_arrow(vocab_size, arrow_data)`
-- `encode(text) -> list[int]`
+- `encode(doc, allowed_special="all") -> list[int]` (`"all"`, `"none"`, or a set of special-token strings; releases the GIL)
+- `encode_ordinary(doc) -> list[int]`
+- `encode_batch(docs, allowed_special="all") -> list[list[int]]` (Rayon parallel; releases the GIL)
+- `encode_ordinary_batch(docs) -> list[list[int]]`
 - `decode(token_ids) -> bytes`
 - `decode_to_string(token_ids) -> str`
+- `pattern() -> str`, `vocab_size() -> int`, `special_tokens() -> dict[str, int]`, `merges() -> list[tuple[tuple[int, int], int]]`, `get_mergeable_ranks() -> dict[bytes, int]`
+- `save(path)`, `BPE.load(path)` (JSON)
+- `save_tiktoken(path)`, `BPE.load_tiktoken(path, split_pattern=None, special_tokens=None)` (`.tiktoken` base64)
 
 Rust:
 
-- `BPE::default()`
-- `BPE::new(split_pattern, special_tokens) -> Result<BPE, BPEError>`
+- `BPE::default()`, `BPE::new(split_pattern, special_tokens) -> Result<BPE, BPEError>`
 - `BPE::train(vocab_size, docs)`
-- `BPE::encode(text) -> Vec<u32>`
+- `BPE::encode(doc) -> Vec<u32>`, `BPE::encode_ordinary(doc) -> Vec<u32>`, `BPE::encode_with_special(doc, &AllowedSpecial) -> Vec<u32>`
+- `BPE::encode_batch(docs)`, `BPE::encode_ordinary_batch(docs)`, `BPE::encode_batch_with_special(docs, &AllowedSpecial)`
 - `BPE::decode(token_ids) -> Vec<u8>`
+- `BPE::pattern()`, `BPE::vocab_size()`, `BPE::special_tokens()`, `BPE::merges()`, `BPE::get_mergeable_ranks()`
+- `BPE::save(path)`, `BPE::load(path)`, `BPE::save_tiktoken(path)`, `BPE::load_tiktoken(path, split_pattern, special_tokens)`
 
 ## Behavior Notes
 
-- The base vocabulary is the raw byte range `0..=255`.
+- The base vocabulary is the raw byte range `0..=255` (and `load_tiktoken` requires identity base byte ranks `0..=255`).
 - `decode(...)` silently skips unknown token IDs.
 - `decode_to_string(...)` raises `UnicodeDecodeError` if the decoded bytes are not valid UTF-8.
 - Calling `train(...)` or `train_arrow(...)` again replaces previously learned merges while keeping the byte vocabulary and configured special tokens.
+- Training scratch buffers are cleared and shrunk once `train(...)` / `train_arrow(...)` finishes, and overlapping pair occurrences (such as `"aaa"` / `"aaaaa"`) merge deterministically left-to-right.
+- Chunk frequencies and pair counts use `u64` counters to avoid `u32` overflow on very large corpora.
 
 ## Why It Is Fast
 
@@ -215,30 +259,33 @@ At a high level, training is `O(N)` setup plus local `O(k)` updates per learned 
 
 ## Comparison
 
-Feature comparison against common BPE libraries (reflecting `fast-bpe-rs` `v0.6.1`):
+Feature comparison against common BPE libraries (reflecting `fast-bpe-rs` on `main` / upcoming `v0.7.0`):
 
 | Library | License | Primary language | BPE training | Zero-copy PyArrow input | Save/load or export | Best fit |
 | --- | --- | --- | --- | --- | --- | --- |
-| **fast-bpe-rs** (`v0.6.1`) | Apache-2.0 | Rust (Python via PyO3) | Yes (byte-level, Rayon) | Yes (`train_arrow`, `Array` / `ChunkedArray`) | No (tracked in Issues) | In-memory byte-level BPE training from Python strings or PyArrow arrays |
+| **fast-bpe-rs** (`v0.7.0` prep) | Apache-2.0 | Rust (Python via PyO3) | Yes (byte-level, Rayon) | Yes (`train_arrow`, `Array` / `ChunkedArray`) | Yes (JSON `save`/`load`, `.tiktoken` base64, `get_mergeable_ranks`) | Byte-level BPE training from Python strings or PyArrow arrays with `tiktoken` export |
 | [openai/tiktoken](https://github.com/openai/tiktoken) | MIT | Rust + Python | No (inference-only public API) | No | Loads `.tiktoken` / `mergeable_ranks` | Fast inference with OpenAI or exported `mergeable_ranks` vocabularies |
 | [huggingface/tokenizers](https://github.com/huggingface/tokenizers) | Apache-2.0 | Rust (Python, Node.js, WASM) | `0.23`: yes (plus WordPiece, Unigram, WordLevel); `v1.0.x`: no Python training yet (pin `0.23` to train, then load saved `tokenizer.json` in `v1`; unstable Rust `tk-train` crate; JS training undecided) | No (`0.23` takes files or Python string iterators) | Yes (`tokenizer.json`; loading standalone `vocab.json`/`merges.txt` via `from_file` is `0.23`-only; `v1` uses `tokenizer.json` or passes vocab/merges to the Python model constructor) | Full tokenizer pipelines and the Hugging Face ecosystem |
 | [karpathy/rustbpe](https://github.com/karpathy/rustbpe) | MIT | Rust (Python via PyO3) | Yes (byte-level, Rayon) | No (Python string iterators) | Yes (`get_mergeable_ranks` / `get_pattern` for `tiktoken`) | Training a GPT-style BPE tokenizer and exporting directly to `tiktoken` |
 | [karpathy/minbpe](https://github.com/karpathy/minbpe) | MIT | Python | Yes (byte-level, single-threaded) | No | Yes (`.model` / `.vocab` files) | Learning and experimenting with BPE in pure Python |
 | [github/rust-gems](https://github.com/github/rust-gems) (`bpe`) | MIT | Rust | No (inference / chunking) | No | Yes (`serde` serialize/deserialize) | Pure-Rust BPE encoding, counting, and document chunking |
 
+## Benchmarks
+
+A reproducible comparative training benchmark harness lives in [`benchmarks/bench_train.py`](benchmarks/bench_train.py) (see [`benchmarks/README.md`](benchmarks/README.md)), alongside a pure-Rust Criterion suite in [`benches/bpe_bench.rs`](benches/bpe_bench.rs). Official comparative numbers are produced on public GitHub Actions runners via the manual [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) (`workflow_dispatch`) workflow rather than on developer workstations.
+
 ## When NOT to Use / Limitations
 
-- **No save/load or `tiktoken` merge export yet** (tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues)). Trained merges stay only in memory on the `BPE` instance today.
-- **No comparative benchmark numbers yet** (tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues)). This repository does not currently publish measured throughput or memory comparisons against other tokenizers.
-- **Single-document `encode()` targets correctness over maximum inference throughput.** There is currently no `encode_batch` API, and `encode()` runs on one string at a time (without releasing the Python GIL, and recompiling the split regex on each call).
-- **The Rust crate currently enables `pyo3` and `mimalloc` unconditionally** (tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues)). `Cargo.toml` pulls in `pyo3` and `pyo3-log` without a feature gate, and `src/lib.rs` registers `mimalloc` as the global allocator (`#[global_allocator]`), which can conflict with downstream Rust binaries.
+- **No published official benchmark table yet.** Run [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) or [`benchmarks/bench_train.py`](benchmarks/bench_train.py) to generate median/min/max timing, throughput, and peak RSS tables plus an SVG chart on your target runner.
+- **`load_tiktoken` requires identity base byte ranks `0..=255`.** Vocabularies that permute the single-byte range (such as `cl100k_base`) are rejected cleanly with a format error.
+- **No streaming Arrow / Parquet training yet.** Input `Array` / `ChunkedArray` columns must fit in memory; `RecordBatchReader` streaming is planned for a later release.
 - **No WordPiece, Unigram, or SentencePiece support.** Only byte-level BPE is implemented.
 
 ## FAQ
 
 ### Does it support `tiktoken` export?
 
-Not yet (as of `v0.6.1`). `fast-bpe-rs` does not currently expose `mergeable_ranks`, a save/load API, or `.tiktoken` export. Persistence and export are tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues).
+Yes. Call `bpe.get_mergeable_ranks()` and `bpe.special_tokens()` to pass directly into `tiktoken.Encoding(...)`, or use `bpe.save_tiktoken(path)` / `BPE.load_tiktoken(path, ...)` for the standard base64 `.tiktoken` line format. For full tokenizer state (including `split_pattern` and `special_tokens`), use `bpe.save(path)` / `BPE.load(path)`.
 
 ### Can I train from PyArrow or Parquet?
 

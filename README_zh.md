@@ -10,18 +10,16 @@
 
 [English](README.md) | 中文
 
-`fast-bpe-rs` 是一个基于 Apache-2.0 协议的 Rust 和 Python 库，用于字节级 Byte Pair Encoding（BPE）分词器训练与分词，支持零拷贝 PyArrow 字符串输入和调用方自定义的特殊 token。
+`fast-bpe-rs` 是一个基于 Apache-2.0 协议的 Rust 和 Python 库，用于字节级 Byte Pair Encoding（BPE）分词器训练与分词，支持零拷贝 PyArrow 字符串输入、`tiktoken` 兼容的合并规则导出以及调用方自定义的特殊 token。
 
 当前仓库提供以下接口：
 
-- Rust `BPE` 类型：`fast_bpe_rs::BPE`
-- Python `BPE` 类：`from fast_bpe_rs import BPE`
-- 通过 `train(...)` 从 Python 字符串训练
-- 通过 `train_arrow(...)` 从 PyArrow 字符串数组训练
-- `encode(...)`、`decode(...)` 和 `decode_to_string(...)`
+- 纯 Rust `BPE` 类型：`fast_bpe_rs::BPE`（默认不依赖 Python，也不注册全局分配器）
+- 带类型存根的 Python `BPE` 类：`from fast_bpe_rs import BPE`（包含 `fast_bpe_rs.pyi` 和 `py.typed`）
+- 通过 `train(...)` 从 Python 字符串训练，或通过 `train_arrow(...)` 从 PyArrow 字符串数组训练
+- `encode(...)`（支持 `allowed_special`）、`encode_ordinary(...)`、并行 `encode_batch(...)` / `encode_ordinary_batch(...)`、`decode(...)` 和 `decode_to_string(...)`
 - 具有固定 token ID 的自定义特殊 token
-
-目前尚未提供模型保存/加载或合并规则导出 API。
+- 词表检查、带版本号的 JSON `save(...)` / `load(...)`，以及 `tiktoken` 兼容的 `get_mergeable_ranks()`、`save_tiktoken(...)` 和 `load_tiktoken(...)`
 
 ## 环境要求
 
@@ -71,7 +69,7 @@ print(text)  # banana banana
 
 ## 分割正则（Split Patterns）
 
-在 Python 中，`split_pattern` 为必填参数。每个正则匹配结果会成为一个独立分块（chunk），BPE 合并不会跨越分块边界。
+在 Python 中，`split_pattern` 为可选参数；省略或传入 `None` 时默认使用 `BPE.DEFAULT_SPLIT_PATTERN`（同时导出为 `fast_bpe_rs.DEFAULT_SPLIT_PATTERN`）。每个正则匹配结果会成为一个独立分块（chunk），BPE 合并不会跨越分块边界。
 
 常见选择：
 
@@ -93,6 +91,36 @@ bpe = BPE(GPT_SPLIT_PATTERN)
 ```
 
 Rust API 通过 `BPE::DEFAULT_SPLIT_PATTERN` 暴露相同的默认正则，并在 `BPE::default()` 与 `BPE::new(None, ...)` 中默认使用它。
+
+## 持久化与 `tiktoken` 导出
+
+使用带版本号的 JSON 保存和加载完整分词器（包含分割正则、特殊 token 和学到的合并规则）：
+
+```python
+from fast_bpe_rs import BPE
+
+bpe = BPE(special_tokens={"<|eos|>": 500})
+bpe.train(300, ["hello world " * 10])
+bpe.save("tokenizer.json")
+reloaded = BPE.load("tokenizer.json")
+```
+
+直接导出可合并 rank 给 `tiktoken`（特殊 token 单独保存）：
+
+```python
+import tiktoken
+
+enc = tiktoken.Encoding(
+    name="custom",
+    pat_str=bpe.pattern(),
+    mergeable_ranks=bpe.get_mergeable_ranks(),
+    special_tokens=bpe.special_tokens(),
+)
+
+# 或读写标准 base64 `.tiktoken` 行格式：
+bpe.save_tiktoken("tokenizer.tiktoken")
+from_tiktoken = BPE.load_tiktoken("tokenizer.tiktoken", special_tokens={"<|eos|>": 500})
+```
 
 ## 特殊 Token
 
@@ -149,6 +177,12 @@ print(bpe.encode("hello world"))  # [256, 108, 108, 111, 32, 119, 111, 114, 108,
 
 ## Rust 快速开始
 
+默认情况下 Rust crate 不启用任何可选特性（纯 Rust、无 Python 依赖、不注册 `#[global_allocator]`）。可选 Cargo 特性：
+
+- `python`：启用 PyO3 绑定（`PyBPE` 与 `fast_bpe_rs` 扩展模块）和 `pyo3-log`
+- `mimalloc`：将 `mimalloc` v3 注册为 `#[global_allocator]`（Python wheel 通过 `pyproject.toml` 启用）
+- `arrow`：启用 `train_arrow(...)` 零拷贝 PyArrow 输入（自动启用 `python`）
+
 ```rust
 use fast_bpe_rs::BPE;
 
@@ -175,29 +209,39 @@ let mut bpe = BPE::new(
 
 ## 公开 API
 
-Python：
+Python（随包提供 `fast_bpe_rs.pyi` 与 `py.typed` 类型标记）：
 
-- `BPE(split_pattern, special_tokens=None)`
+- `BPE(split_pattern=None, special_tokens=None)`（`BPE.DEFAULT_SPLIT_PATTERN` / `DEFAULT_SPLIT_PATTERN`）
 - `train(vocab_size, docs)`
 - `train_arrow(vocab_size, arrow_data)`
-- `encode(text) -> list[int]`
+- `encode(doc, allowed_special="all") -> list[int]`（支持 `"all"`、`"none"` 或特殊 token 字符串集合；释放 GIL）
+- `encode_ordinary(doc) -> list[int]`
+- `encode_batch(docs, allowed_special="all") -> list[list[int]]`（Rayon 并行；释放 GIL）
+- `encode_ordinary_batch(docs) -> list[list[int]]`
 - `decode(token_ids) -> bytes`
 - `decode_to_string(token_ids) -> str`
+- `pattern() -> str`、`vocab_size() -> int`、`special_tokens() -> dict[str, int]`、`merges() -> list[tuple[tuple[int, int], int]]`、`get_mergeable_ranks() -> dict[bytes, int]`
+- `save(path)`、`BPE.load(path)`（JSON）
+- `save_tiktoken(path)`、`BPE.load_tiktoken(path, split_pattern=None, special_tokens=None)`（`.tiktoken` base64）
 
 Rust：
 
-- `BPE::default()`
-- `BPE::new(split_pattern, special_tokens) -> Result<BPE, BPEError>`
+- `BPE::default()`、`BPE::new(split_pattern, special_tokens) -> Result<BPE, BPEError>`
 - `BPE::train(vocab_size, docs)`
-- `BPE::encode(text) -> Vec<u32>`
+- `BPE::encode(doc) -> Vec<u32>`、`BPE::encode_ordinary(doc) -> Vec<u32>`、`BPE::encode_with_special(doc, &AllowedSpecial) -> Vec<u32>`
+- `BPE::encode_batch(docs)`、`BPE::encode_ordinary_batch(docs)`、`BPE::encode_batch_with_special(docs, &AllowedSpecial)`
 - `BPE::decode(token_ids) -> Vec<u8>`
+- `BPE::pattern()`、`BPE::vocab_size()`、`BPE::special_tokens()`、`BPE::merges()`、`BPE::get_mergeable_ranks()`
+- `BPE::save(path)`、`BPE::load(path)`、`BPE::save_tiktoken(path)`、`BPE::load_tiktoken(path, split_pattern, special_tokens)`
 
 ## 行为说明
 
-- 基础词表为原始字节范围 `0..=255`。
+- 基础词表为原始字节范围 `0..=255`（`load_tiktoken` 要求基础字节使用恒等 rank `0..=255`）。
 - `decode(...)` 会静默跳过未知的 token ID。
 - 若解码后的字节不是合法 UTF-8，`decode_to_string(...)` 会抛出 `UnicodeDecodeError`。
 - 再次调用 `train(...)` 或 `train_arrow(...)` 会替换此前学到的合并规则，同时保留基础字节词表和已配置的特殊 token。
+- `train(...)` / `train_arrow(...)` 结束后会清空并释放训练期临时缓冲区；重叠片段（如 `"aaa"` / `"aaaaa"`）按确定性的从左到右顺序合并。
+- 分块频次与相邻对计数使用 `u64`，避免超大语料下发生 `u32` 溢出。
 
 ## 为什么更快
 
@@ -215,30 +259,33 @@ Rust：
 
 ## 对比
 
-与常见 BPE 库的功能对比（基于 `fast-bpe-rs` `v0.6.1`）：
+与常见 BPE 库的功能对比（基于 `fast-bpe-rs` `main` / 即将发布的 `v0.7.0`）：
 
 | 库 | 协议 | 主要语言 | BPE 训练 | 零拷贝 PyArrow 输入 | 保存/加载或导出 | 适用场景 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **fast-bpe-rs**（`v0.6.1`） | Apache-2.0 | Rust（PyO3 提供 Python 绑定） | 支持（字节级，Rayon 并行） | 支持（`train_arrow`，`Array` / `ChunkedArray`） | 暂不支持（已在 Issues 跟踪） | 从 Python 字符串或 PyArrow 数组进行内存内字节级 BPE 训练 |
+| **fast-bpe-rs**（`v0.7.0` 准备中） | Apache-2.0 | Rust（PyO3 提供 Python 绑定） | 支持（字节级，Rayon 并行） | 支持（`train_arrow`，`Array` / `ChunkedArray`） | 支持（JSON `save`/`load`、`.tiktoken` base64、`get_mergeable_ranks`） | 从 Python 字符串或 PyArrow 数组进行字节级 BPE 训练并导出到 `tiktoken` |
 | [openai/tiktoken](https://github.com/openai/tiktoken) | MIT | Rust + Python | 不支持（公开 API 仅推理） | 不支持 | 支持加载 `.tiktoken` / `mergeable_ranks` | 使用 OpenAI 或已导出 `mergeable_ranks` 词表的高速推理 |
 | [huggingface/tokenizers](https://github.com/huggingface/tokenizers) | Apache-2.0 | Rust（Python、Node.js、WASM） | `0.23`：支持（另含 WordPiece、Unigram、WordLevel）；`v1.0.x`：暂未提供 Python 训练（需锁定 `0.23` 训练，再在 `v1` 中加载保存的 `tokenizer.json`；Rust 需使用不稳定的 `tk-train` crate；JS 训练尚未确定） | 不支持（`0.23` 接受文件或 Python 字符串迭代器） | 支持（`tokenizer.json`；通过 `from_file` 加载独立的 `vocab.json`/`merges.txt` 仅限 `0.23`；`v1` 使用 `tokenizer.json` 或向 Python 模型构造函数传入 vocab/merges） | 完整分词流水线及 Hugging Face 生态 |
 | [karpathy/rustbpe](https://github.com/karpathy/rustbpe) | MIT | Rust（PyO3 提供 Python 绑定） | 支持（字节级，Rayon 并行） | 不支持（Python 字符串迭代器） | 支持（`get_mergeable_ranks` / `get_pattern`，可导出至 `tiktoken`） | 训练 GPT 风格 BPE 分词器并直接导出到 `tiktoken` |
 | [karpathy/minbpe](https://github.com/karpathy/minbpe) | MIT | Python | 支持（字节级，单线程） | 不支持 | 支持（`.model` / `.vocab` 文件） | 纯 Python 环境下学习、阅读与实验 BPE |
 | [github/rust-gems](https://github.com/github/rust-gems)（`bpe`） | MIT | Rust | 不支持（推理 / 分块） | 不支持 | 支持（`serde` 序列化/反序列化） | 纯 Rust 环境的 BPE 编码、计数与文档分块 |
 
+## 基准测试
+
+可复现的训练对比基准脚本位于 [`benchmarks/bench_train.py`](benchmarks/bench_train.py)（详见 [`benchmarks/README.md`](benchmarks/README.md)），同时 [`benches/bpe_bench.rs`](benches/bpe_bench.rs) 提供纯 Rust Criterion 微基准测试。正式对比数据仅通过公共 GitHub Actions 手动触发工作流 [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml)（`workflow_dispatch`）生成，不提交开发者本地工作站数据。
+
 ## 不适用场景与局限
 
-- **暂不支持保存/加载或 `tiktoken` 合并规则导出**（已在 [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues) 跟踪）。当前训练结果仅保存在 `BPE` 实例的内存中。
-- **暂未发布对比基准测试数据**（已在 [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues) 跟踪）。本仓库目前不包含与其他分词器的实测吞吐或内存对比。
-- **单文档 `encode()` 当前优先保证正确性而非极限推理吞吐。** 目前没有 `encode_batch` API，且 `encode()` 每次只处理一条字符串（未释放 Python GIL，且每次调用都会重新编译分割正则）。
-- **Rust crate 当前无条件启用了 `pyo3` 和 `mimalloc`**（已在 [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues) 跟踪）。`Cargo.toml` 无条件依赖 `pyo3` 与 `pyo3-log`，且 `src/lib.rs` 无条件将 `mimalloc` 注册为 `#[global_allocator]`，可能与下游 Rust 二进制的全局分配器冲突。
+- **暂未发布正式对比基准数据表。** 可运行 [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) 或 [`benchmarks/bench_train.py`](benchmarks/bench_train.py) 在目标运行器上生成中位数/最小值/最大值耗时、吞吐量、峰值 RSS 表格与 SVG 图表。
+- **`load_tiktoken` 要求基础字节使用恒等 rank `0..=255`。** 对单字节范围做了重排的词表（如 `cl100k_base`）会以格式错误拒绝。
+- **暂不支持流式 Arrow / Parquet 训练。** 输入的 `Array` / `ChunkedArray` 列需能放入内存；`RecordBatchReader` 流式支持计划在后续版本提供。
 - **不支持 WordPiece、Unigram 或 SentencePiece。** 仅实现字节级 BPE。
 
 ## 常见问题（FAQ）
 
 ### 是否支持导出到 `tiktoken`？
 
-截至 `v0.6.1` 暂不支持。`fast-bpe-rs` 目前尚未暴露 `mergeable_ranks`、保存/加载 API 或 `.tiktoken` 导出，相关功能已在 [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues) 中跟踪。
+支持。可直接将 `bpe.get_mergeable_ranks()` 与 `bpe.special_tokens()` 传入 `tiktoken.Encoding(...)`，或使用 `bpe.save_tiktoken(path)` / `BPE.load_tiktoken(path, ...)` 读写标准 base64 `.tiktoken` 行格式。如需保存完整分词器状态（包含 `split_pattern` 与 `special_tokens`），请使用 `bpe.save(path)` / `BPE.load(path)`。
 
 ### 可以从 PyArrow 或 Parquet 训练吗？
 
