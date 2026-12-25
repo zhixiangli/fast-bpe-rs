@@ -1,6 +1,16 @@
 # fast-bpe-rs
 
-Fast Byte Pair Encoding (BPE) training and tokenization in Rust, with Python bindings built with PyO3.
+[![CI](https://github.com/zhixiangli/fast-bpe-rs/workflows/CI/badge.svg)](https://github.com/zhixiangli/fast-bpe-rs/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/fast-bpe-rs)](https://pypi.org/project/fast-bpe-rs/)
+[![crates.io](https://img.shields.io/crates/v/fast-bpe-rs)](https://crates.io/crates/fast-bpe-rs)
+[![docs.rs](https://img.shields.io/docsrs/fast-bpe-rs)](https://docs.rs/fast-bpe-rs)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://pypi.org/project/fast-bpe-rs/)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)](https://crates.io/crates/fast-bpe-rs)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+English | [中文](README_zh.md)
+
+fast-bpe-rs is an Apache-2.0 Rust and Python library for byte-level Byte Pair Encoding (BPE) tokenizer training and tokenization, with zero-copy PyArrow string input and caller-defined special tokens.
 
 The repository currently exposes:
 
@@ -40,7 +50,7 @@ cargo add fast-bpe-rs
 
 ## Python Quick Start
 
-`fast-bpe-rs` is published on PyPI as `fast-bpe-rs`, but the Python import name is `fast_bpe_rs`.
+`fast-bpe-rs` is published on PyPI as `fast-bpe-rs`, while the Python import name is `fast_bpe_rs`.
 
 ```python
 from fast_bpe_rs import BPE
@@ -52,10 +62,12 @@ ids = bpe.encode("banana banana")
 raw = bpe.decode(ids)
 text = bpe.decode_to_string(ids)
 
-print(ids)
-print(raw)
-print(text)
+print(ids)   # [257, 256, 97, 32, 257, 256, 97]
+print(raw)   # b'banana banana'
+print(text)  # banana banana
 ```
+
+Here token `256` is the learned merge `b'an'` (ties break by lexicographically smallest `(left_id, right_id)`) and `257` is `b'ban'`.
 
 ## Split Patterns
 
@@ -64,8 +76,10 @@ In Python, `split_pattern` is required. Each regex match becomes its own chunk, 
 Common choices:
 
 - `r"(?s).+"`: treat each input string as one mergeable chunk
-- `r"\S+"`: keep merges inside non-whitespace spans
-- a GPT-style pattern: closer to common tokenizer behavior for natural language
+- `r"\S+"`: keep merges inside non-whitespace spans (drops unmatched whitespace; see warning below)
+- a GPT-style pattern: closer to common tokenizer behavior for natural language while preserving whitespace
+
+> **Warning:** `fast-bpe-rs` only encodes substrings matched by `split_pattern`. With `r"\S+"`, unmatched whitespace characters (spaces, tabs, and newlines) are silently dropped during encoding. For example, `"go stop go"` encoded with `BPE(r"\S+")` decodes to `b'gostopgo'`. Use a pattern that also matches whitespace (such as `r"(?s).+"` or the GPT-style pattern below) if you need lossless round-tripping.
 
 Example GPT-style pattern:
 
@@ -78,11 +92,11 @@ GPT_SPLIT_PATTERN = (
 bpe = BPE(GPT_SPLIT_PATTERN)
 ```
 
-The Rust API also exposes this default pattern through `BPE::default()` and `BPE::new(None, ...)`.
+The Rust API exposes this same pattern as `BPE::DEFAULT_SPLIT_PATTERN` and uses it by default in `BPE::default()` and `BPE::new(None, ...)`.
 
 ## Special Tokens
 
-Special tokens are matched literally and keep the exact IDs you assign them.
+Special tokens are matched literally (longest match first) and keep the exact IDs you assign them.
 
 ```python
 from fast_bpe_rs import BPE
@@ -98,14 +112,15 @@ bpe = BPE(
 bpe.train(905, ["a<pad>a", "<pad><eos><pad>"])
 ids = bpe.encode("a<pad><eos>a")
 
-print(ids)  # [97, 900, 901, 97]
-print(bpe.decode([900, 901]))  # b"<pad><eos>"
+print(ids)                     # [97, 900, 901, 97]
+print(bpe.decode([900, 901]))  # b'<pad><eos>'
 ```
 
 Rules enforced by the code:
 
 - special token IDs must be unique
 - special token IDs must be `>= 256`
+- learned merge IDs in `256..vocab_size` skip reserved special token IDs
 - special tokens do not merge with surrounding text
 - special tokens do not merge with each other
 
@@ -121,15 +136,16 @@ bpe = BPE(r"(?s).+")
 docs = pa.array(["hello world", "hello there", "hello again"])
 
 bpe.train_arrow(257, docs)
-print(bpe.encode("hello world"))
+print(bpe.encode("hello world"))  # [256, 108, 108, 111, 32, 119, 111, 114, 108, 100]
 ```
 
 Behavior to know:
 
-- `train_arrow(...)` expects string Arrow data
+- `train_arrow(...)` accepts `string` (`Utf8`), `large_string` (`LargeUtf8`), and `string_view` (`Utf8View`) Arrow `Array` and `ChunkedArray` inputs
 - null entries are skipped
 - whitespace-only strings are skipped
-- Arrow buffers are read without copying the text into Python-owned `str` objects first
+- Arrow buffers are read without copying the text into Python-owned `str` objects first, and the Python GIL is released while training runs in Rust
+- Parquet text columns can be passed after loading them into memory (for example, `pyarrow.parquet.read_table(path, columns=["text"])["text"]`)
 
 ## Rust Quick Start
 
@@ -163,7 +179,7 @@ Python:
 
 - `BPE(split_pattern, special_tokens=None)`
 - `train(vocab_size, docs)`
-- `train_arrow(vocab_size, arrow_array)`
+- `train_arrow(vocab_size, arrow_data)`
 - `encode(text) -> list[int]`
 - `decode(token_ids) -> bytes`
 - `decode_to_string(token_ids) -> str`
@@ -181,7 +197,7 @@ Rust:
 - The base vocabulary is the raw byte range `0..=255`.
 - `decode(...)` silently skips unknown token IDs.
 - `decode_to_string(...)` raises `UnicodeDecodeError` if the decoded bytes are not valid UTF-8.
-- Calling `train(...)` again replaces previously learned merges while keeping the byte vocabulary and configured special tokens.
+- Calling `train(...)` or `train_arrow(...)` again replaces previously learned merges while keeping the byte vocabulary and configured special tokens.
 
 ## Why It Is Fast
 
@@ -197,6 +213,49 @@ Compared with a textbook BPE trainer, `fast-bpe-rs` avoids repeated full-corpus 
 
 At a high level, training is `O(N)` setup plus local `O(k)` updates per learned merge, rather than repeated `O(N)` full rescans.
 
+## Comparison
+
+Feature comparison against common BPE libraries (reflecting `fast-bpe-rs` `v0.6.1`):
+
+| Library | License | Primary language | BPE training | Zero-copy PyArrow input | Save/load or export | Best fit |
+| --- | --- | --- | --- | --- | --- | --- |
+| **fast-bpe-rs** (`v0.6.1`) | Apache-2.0 | Rust (Python via PyO3) | Yes (byte-level, Rayon) | Yes (`train_arrow`, `Array` / `ChunkedArray`) | No (tracked in Issues) | In-memory byte-level BPE training from Python strings or PyArrow arrays |
+| [openai/tiktoken](https://github.com/openai/tiktoken) | MIT | Rust + Python | No (inference-only public API) | No | Loads `.tiktoken` / `mergeable_ranks` | Fast inference with OpenAI or exported `mergeable_ranks` vocabularies |
+| [huggingface/tokenizers](https://github.com/huggingface/tokenizers) | Apache-2.0 | Rust (Python, Node.js, WASM) | `0.23`: yes (plus WordPiece, Unigram, WordLevel); `v1.0.x`: no Python training yet (pin `0.23` to train, then load saved `tokenizer.json` in `v1`; unstable Rust `tk-train` crate; JS training undecided) | No (`0.23` takes files or Python string iterators) | Yes (`tokenizer.json`; loading standalone `vocab.json`/`merges.txt` via `from_file` is `0.23`-only; `v1` uses `tokenizer.json` or passes vocab/merges to the Python model constructor) | Full tokenizer pipelines and the Hugging Face ecosystem |
+| [karpathy/rustbpe](https://github.com/karpathy/rustbpe) | MIT | Rust (Python via PyO3) | Yes (byte-level, Rayon) | No (Python string iterators) | Yes (`get_mergeable_ranks` / `get_pattern` for `tiktoken`) | Training a GPT-style BPE tokenizer and exporting directly to `tiktoken` |
+| [karpathy/minbpe](https://github.com/karpathy/minbpe) | MIT | Python | Yes (byte-level, single-threaded) | No | Yes (`.model` / `.vocab` files) | Learning and experimenting with BPE in pure Python |
+| [github/rust-gems](https://github.com/github/rust-gems) (`bpe`) | MIT | Rust | No (inference / chunking) | No | Yes (`serde` serialize/deserialize) | Pure-Rust BPE encoding, counting, and document chunking |
+
+## When NOT to Use / Limitations
+
+- **No save/load or `tiktoken` merge export yet** (tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues)). Trained merges stay only in memory on the `BPE` instance today.
+- **No comparative benchmark numbers yet** (tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues)). This repository does not currently publish measured throughput or memory comparisons against other tokenizers.
+- **Single-document `encode()` targets correctness over maximum inference throughput.** There is currently no `encode_batch` API, and `encode()` runs on one string at a time (without releasing the Python GIL, and recompiling the split regex on each call).
+- **The Rust crate currently enables `pyo3` and `mimalloc` unconditionally** (tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues)). `Cargo.toml` pulls in `pyo3` and `pyo3-log` without a feature gate, and `src/lib.rs` registers `mimalloc` as the global allocator (`#[global_allocator]`), which can conflict with downstream Rust binaries.
+- **No WordPiece, Unigram, or SentencePiece support.** Only byte-level BPE is implemented.
+
+## FAQ
+
+### Does it support `tiktoken` export?
+
+Not yet (as of `v0.6.1`). `fast-bpe-rs` does not currently expose `mergeable_ranks`, a save/load API, or `.tiktoken` export. Persistence and export are tracked in [Issues](https://github.com/zhixiangli/fast-bpe-rs/issues).
+
+### Can I train from PyArrow or Parquet?
+
+Yes, for in-memory PyArrow string columns. Install `fast-bpe-rs[arrow]` and pass a PyArrow `Array` or `ChunkedArray` of type `string`, `large_string`, or `string_view` to `train_arrow(vocab_size, arrow_data)`. For Parquet files, read the text column with `pyarrow.parquet.read_table(path, columns=["text"])["text"]` and pass it to `train_arrow(...)`. Streaming `RecordBatchReader` input is not supported yet.
+
+### Why is the import name `fast_bpe_rs`?
+
+Python module names cannot contain hyphens. The package is distributed as `fast-bpe-rs` on PyPI and crates.io, while the importable Python module and Rust crate name is `fast_bpe_rs`.
+
+### Does `r"\S+"` keep spaces?
+
+No. `fast-bpe-rs` only encodes substrings matched by `split_pattern`, so unmatched characters (including spaces, tabs, and newlines when using `r"\S+"`) are silently dropped. For example, encoding `"go stop go"` with `BPE(r"\S+")` decodes to `b'gostopgo'`. Use a pattern that matches whitespace too (such as `r"(?s).+"` or the GPT-style pattern above) for lossless round-tripping.
+
+### How do special token IDs work?
+
+Pass a `{token: token_id}` mapping when constructing `BPE`. Every ID must be unique and `>= 256` so `0..=255` remains reserved for raw bytes. During training, learned merges are assigned IDs from `256` up to `vocab_size - 1`, skipping any reserved special token IDs. Special tokens are matched literally (longest match first), keep their exact assigned IDs, and never merge with surrounding text or with each other.
+
 ## Repository Notes
 
 This repository also includes:
@@ -204,6 +263,12 @@ This repository also includes:
 - `python/tests/` for Python binding and parity tests
 - `python/train_hf_dataset.py` for timing training on a few supported Hugging Face datasets
 
-## License
+## Links & License
 
-[Apache 2.0](LICENSE)
+- PyPI: [https://pypi.org/project/fast-bpe-rs/](https://pypi.org/project/fast-bpe-rs/)
+- crates.io: [https://crates.io/crates/fast-bpe-rs](https://crates.io/crates/fast-bpe-rs)
+- docs.rs: [https://docs.rs/fast-bpe-rs](https://docs.rs/fast-bpe-rs)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+- Author / more projects: [https://github.com/zhixiangli](https://github.com/zhixiangli)
+- License: [Apache-2.0](LICENSE)
