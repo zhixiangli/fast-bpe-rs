@@ -67,7 +67,7 @@ print(raw)   # b'banana banana'
 print(text)  # banana banana
 ```
 
-其中 token `256` 是学到的合并 `b'an'`（频次相同时按 `(left_id, right_id)` 字典序打破平局），`257` 是 `b'ban'`。
+其中 token `256` 是学到的合并 `b'an'`（频次相同时按字典序最小的 `(left_id, right_id)` 打破平局），`257` 是 `b'ban'`。
 
 ## 分割正则（Split Patterns）
 
@@ -179,7 +179,7 @@ Python：
 
 - `BPE(split_pattern, special_tokens=None)`
 - `train(vocab_size, docs)`
-- `train_arrow(vocab_size, arrow_array)`
+- `train_arrow(vocab_size, arrow_data)`
 - `encode(text) -> list[int]`
 - `decode(token_ids) -> bytes`
 - `decode_to_string(token_ids) -> str`
@@ -221,7 +221,7 @@ Rust：
 | --- | --- | --- | --- | --- | --- | --- |
 | **fast-bpe-rs**（`v0.6.1`） | Apache-2.0 | Rust（PyO3 提供 Python 绑定） | 支持（字节级，Rayon 并行） | 支持（`train_arrow`，`Array` / `ChunkedArray`） | 暂不支持（已在 Issues 跟踪） | 从 Python 字符串或 PyArrow 数组进行内存内字节级 BPE 训练 |
 | [openai/tiktoken](https://github.com/openai/tiktoken) | MIT | Rust + Python | 不支持（公开 API 仅推理） | 不支持 | 支持加载 `.tiktoken` / `mergeable_ranks` | 使用 OpenAI 或已导出 `mergeable_ranks` 词表的高速推理 |
-| [huggingface/tokenizers](https://github.com/huggingface/tokenizers) | Apache-2.0 | Rust（Python、Node.js） | 支持（另含 WordPiece、Unigram、WordLevel） | 不支持（文件或 Python 字符串迭代器） | 支持（`tokenizer.json`、模型文件） | 完整分词流水线及 Hugging Face 生态 |
+| [huggingface/tokenizers](https://github.com/huggingface/tokenizers) | Apache-2.0 | Rust（Python、Node.js、WASM） | `0.23`：支持（另含 WordPiece、Unigram、WordLevel）；`v1.0.x`：暂未提供 Python 训练（需锁定 `0.23` 训练，再在 `v1` 中加载保存的 `tokenizer.json`；Rust 需使用不稳定的 `tk-train` crate；JS 训练尚未确定） | 不支持（`0.23` 接受文件或 Python 字符串迭代器） | 支持（`tokenizer.json`；通过 `from_file` 加载独立的 `vocab.json`/`merges.txt` 仅限 `0.23`；`v1` 使用 `tokenizer.json` 或向 Python 模型构造函数传入 vocab/merges） | 完整分词流水线及 Hugging Face 生态 |
 | [karpathy/rustbpe](https://github.com/karpathy/rustbpe) | MIT | Rust（PyO3 提供 Python 绑定） | 支持（字节级，Rayon 并行） | 不支持（Python 字符串迭代器） | 支持（`get_mergeable_ranks` / `get_pattern`，可导出至 `tiktoken`） | 训练 GPT 风格 BPE 分词器并直接导出到 `tiktoken` |
 | [karpathy/minbpe](https://github.com/karpathy/minbpe) | MIT | Python | 支持（字节级，单线程） | 不支持 | 支持（`.model` / `.vocab` 文件） | 纯 Python 环境下学习、阅读与实验 BPE |
 | [github/rust-gems](https://github.com/github/rust-gems)（`bpe`） | MIT | Rust | 不支持（推理 / 分块） | 不支持 | 支持（`serde` 序列化/反序列化） | 纯 Rust 环境的 BPE 编码、计数与文档分块 |
@@ -242,7 +242,7 @@ Rust：
 
 ### 可以从 PyArrow 或 Parquet 训练吗？
 
-对于内存中的 PyArrow 字符串列可以。安装 `fast-bpe-rs[arrow]` 后，可将 `string`、`large_string` 或 `string_view` 类型的 PyArrow `Array` 或 `ChunkedArray` 传入 `train_arrow(vocab_size, arrow_array)`。对于 Parquet 文件，可先通过 `pyarrow.parquet.read_table(path, columns=["text"])["text"]` 读取文本列再传入 `train_arrow(...)`。目前暂不支持流式 `RecordBatchReader` 输入。
+对于内存中的 PyArrow 字符串列可以。安装 `fast-bpe-rs[arrow]` 后，可将 `string`、`large_string` 或 `string_view` 类型的 PyArrow `Array` 或 `ChunkedArray` 传入 `train_arrow(vocab_size, arrow_data)`。对于 Parquet 文件，可先通过 `pyarrow.parquet.read_table(path, columns=["text"])["text"]` 读取文本列再传入 `train_arrow(...)`。目前暂不支持流式 `RecordBatchReader` 输入。
 
 ### 为什么导入名是 `fast_bpe_rs`？
 
