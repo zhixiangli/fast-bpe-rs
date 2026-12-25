@@ -23,12 +23,13 @@ jobs:
       pull-requests: read
 
     steps:
-      - uses: amannn/action-semantic-pull-request@v5
+      - uses: amannn/action-semantic-pull-request@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   rust:
     name: Rust checks
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
 
     steps:
@@ -69,6 +70,7 @@ jobs:
 
   python:
     name: Python checks (Python ${{ matrix.python-version }})
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -110,6 +112,7 @@ jobs:
 
   package:
     name: Package checks
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
 
     steps:
