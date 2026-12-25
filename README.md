@@ -67,7 +67,7 @@ print(raw)   # b'banana banana'
 print(text)  # banana banana
 ```
 
-Here token `256` is the learned merge `b'an'` (ties break lexicographically by `(left_id, right_id)`) and `257` is `b'ban'`.
+Here token `256` is the learned merge `b'an'` (ties break by lexicographically smallest `(left_id, right_id)`) and `257` is `b'ban'`.
 
 ## Split Patterns
 
@@ -179,7 +179,7 @@ Python:
 
 - `BPE(split_pattern, special_tokens=None)`
 - `train(vocab_size, docs)`
-- `train_arrow(vocab_size, arrow_array)`
+- `train_arrow(vocab_size, arrow_data)`
 - `encode(text) -> list[int]`
 - `decode(token_ids) -> bytes`
 - `decode_to_string(token_ids) -> str`
@@ -221,7 +221,7 @@ Feature comparison against common BPE libraries (reflecting `fast-bpe-rs` `v0.6.
 | --- | --- | --- | --- | --- | --- | --- |
 | **fast-bpe-rs** (`v0.6.1`) | Apache-2.0 | Rust (Python via PyO3) | Yes (byte-level, Rayon) | Yes (`train_arrow`, `Array` / `ChunkedArray`) | No (tracked in Issues) | In-memory byte-level BPE training from Python strings or PyArrow arrays |
 | [openai/tiktoken](https://github.com/openai/tiktoken) | MIT | Rust + Python | No (inference-only public API) | No | Loads `.tiktoken` / `mergeable_ranks` | Fast inference with OpenAI or exported `mergeable_ranks` vocabularies |
-| [huggingface/tokenizers](https://github.com/huggingface/tokenizers) | Apache-2.0 | Rust (Python, Node.js) | Yes (plus WordPiece, Unigram, WordLevel) | No (files or Python string iterators) | Yes (`tokenizer.json`, model files) | Full tokenizer pipelines and the Hugging Face ecosystem |
+| [huggingface/tokenizers](https://github.com/huggingface/tokenizers) | Apache-2.0 | Rust (Python, Node.js, WASM) | `0.23`: yes (plus WordPiece, Unigram, WordLevel); `v1.0.x`: no Python training yet (pin `0.23` to train, then load saved `tokenizer.json` in `v1`; unstable Rust `tk-train` crate; JS training undecided) | No (`0.23` takes files or Python string iterators) | Yes (`tokenizer.json`; loading standalone `vocab.json`/`merges.txt` via `from_file` is `0.23`-only; `v1` uses `tokenizer.json` or passes vocab/merges to the Python model constructor) | Full tokenizer pipelines and the Hugging Face ecosystem |
 | [karpathy/rustbpe](https://github.com/karpathy/rustbpe) | MIT | Rust (Python via PyO3) | Yes (byte-level, Rayon) | No (Python string iterators) | Yes (`get_mergeable_ranks` / `get_pattern` for `tiktoken`) | Training a GPT-style BPE tokenizer and exporting directly to `tiktoken` |
 | [karpathy/minbpe](https://github.com/karpathy/minbpe) | MIT | Python | Yes (byte-level, single-threaded) | No | Yes (`.model` / `.vocab` files) | Learning and experimenting with BPE in pure Python |
 | [github/rust-gems](https://github.com/github/rust-gems) (`bpe`) | MIT | Rust | No (inference / chunking) | No | Yes (`serde` serialize/deserialize) | Pure-Rust BPE encoding, counting, and document chunking |
@@ -242,7 +242,7 @@ Not yet (as of `v0.6.1`). `fast-bpe-rs` does not currently expose `mergeable_ran
 
 ### Can I train from PyArrow or Parquet?
 
-Yes, for in-memory PyArrow string columns. Install `fast-bpe-rs[arrow]` and pass a PyArrow `Array` or `ChunkedArray` of type `string`, `large_string`, or `string_view` to `train_arrow(vocab_size, arrow_array)`. For Parquet files, read the text column with `pyarrow.parquet.read_table(path, columns=["text"])["text"]` and pass it to `train_arrow(...)`. Streaming `RecordBatchReader` input is not supported yet.
+Yes, for in-memory PyArrow string columns. Install `fast-bpe-rs[arrow]` and pass a PyArrow `Array` or `ChunkedArray` of type `string`, `large_string`, or `string_view` to `train_arrow(vocab_size, arrow_data)`. For Parquet files, read the text column with `pyarrow.parquet.read_table(path, columns=["text"])["text"]` and pass it to `train_arrow(...)`. Streaming `RecordBatchReader` input is not supported yet.
 
 ### Why is the import name `fast_bpe_rs`?
 
