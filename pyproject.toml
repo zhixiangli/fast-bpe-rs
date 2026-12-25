@@ -51,7 +51,7 @@ dev = [
 
 [tool.maturin]
 module-name = "fast_bpe_rs"
-features = ["pyo3/extension-module", "pyo3/abi3-py310", "arrow"]
+features = ["python", "mimalloc", "arrow", "pyo3/extension-module", "pyo3/abi3-py310"]
 sdist-generator = "git"
 
 [tool.pytest.ini_options]
