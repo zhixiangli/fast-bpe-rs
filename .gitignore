@@ -10,6 +10,9 @@
 dist/
 __pycache__/
 *.py[cod]
+*.so
+*.pyd
+*.dylib
 .pytest_cache/
 
 # Editors

@@ -50,7 +50,9 @@ dev = [
 ]
 
 [tool.maturin]
-module-name = "fast_bpe_rs"
+module-name = "fast_bpe_rs.fast_bpe_rs"
+python-source = "python"
+python-packages = ["fast_bpe_rs"]
 features = ["python", "mimalloc", "arrow", "pyo3/extension-module", "pyo3/abi3-py310"]
 sdist-generator = "git"
 
