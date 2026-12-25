@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.1](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.7.0...v0.7.1) (2026-12-25)
+
+
+### Performance Improvements
+
+* **bench:** add Python and Rust inference benchmarks and update workflow ([#190](https://github.com/zhixiangli/fast-bpe-rs/issues/190)) ([22ed7e6](https://github.com/zhixiangli/fast-bpe-rs/commit/22ed7e6d77fb4bb29633dc315e6d7459261f78c8))
+* **bench:** harden training benchmark fairness and extract shared helper ([#189](https://github.com/zhixiangli/fast-bpe-rs/issues/189)) ([8bc3a3a](https://github.com/zhixiangli/fast-bpe-rs/commit/8bc3a3a4cb3052de93d42340b7e883cde26bacca))
+
 ## [0.7.0](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.6.1...v0.7.0) (2026-12-25)
 
 
