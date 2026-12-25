@@ -7,6 +7,8 @@
 
 # Python build/test artifacts
 .venv/
+.bench-venv/
+bench-results/
 dist/
 __pycache__/
 *.py[cod]

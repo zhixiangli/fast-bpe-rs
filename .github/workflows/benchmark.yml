@@ -1,0 +1,119 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: Dataset to benchmark
+        required: true
+        type: choice
+        default: wikitext-103-raw-v1
+        options:
+          - wikitext-103-raw-v1
+          - wikitext-2-raw-v1
+          - tinystories
+          - synthetic
+      vocab_size:
+        description: Target vocabulary size
+        required: true
+        type: string
+        default: "32768"
+      runs:
+        description: Number of isolated runs per library
+        required: true
+        type: string
+        default: "3"
+      libraries:
+        description: Comma-separated libraries to benchmark
+        required: true
+        type: string
+        default: fast-bpe-rs-arrow,fast-bpe-rs,rustbpe,tokenizers
+      max_docs:
+        description: Optional cap on non-empty documents (leave blank for full split)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Train benchmark (${{ inputs.dataset }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Create benchmark virtual environment and install base deps
+        run: |
+          uv venv .bench-venv
+          uv pip install --python .bench-venv/bin/python \
+            "maturin>=1.12,<2.0" \
+            "pyarrow>=14.0" \
+            "datasets>=2.0" \
+            "tiktoken>=0.12"
+
+      - name: Install requested comparison libraries
+        env:
+          LIBRARIES: ${{ inputs.libraries }}
+        run: |
+          if [[ ",$LIBRARIES," == *",tokenizers,"* ]]; then
+            uv pip install --python .bench-venv/bin/python "tokenizers>=0.20,<1.0"
+          fi
+          if [[ ",$LIBRARIES," == *",rustbpe,"* ]]; then
+            uv pip install --python .bench-venv/bin/python rustbpe || echo "rustbpe unavailable; will be marked skipped"
+          fi
+          if [[ ",$LIBRARIES," == *",minbpe,"* ]]; then
+            uv pip install --python .bench-venv/bin/python "git+https://github.com/karpathy/minbpe.git" || echo "minbpe unavailable; will be marked skipped"
+          fi
+
+      - name: Build and install fast-bpe-rs (release)
+        run: |
+          uv run --python .bench-venv/bin/python maturin build --release --strip --out dist
+          uv pip install --python .bench-venv/bin/python --force-reinstall dist/*.whl
+
+      - name: Run benchmark harness
+        env:
+          DATASET: ${{ inputs.dataset }}
+          VOCAB_SIZE: ${{ inputs.vocab_size }}
+          RUNS: ${{ inputs.runs }}
+          LIBRARIES: ${{ inputs.libraries }}
+          MAX_DOCS: ${{ inputs.max_docs }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ -n "$MAX_DOCS" ]]; then
+            EXTRA_ARGS+=(--max-docs "$MAX_DOCS")
+          fi
+          .bench-venv/bin/python benchmarks/bench_train.py \
+            --dataset "$DATASET" \
+            --vocab-size "$VOCAB_SIZE" \
+            --runs "$RUNS" \
+            --libraries "$LIBRARIES" \
+            --label "github-actions-ubuntu-latest" \
+            --output-json bench-results/results.json \
+            --output-markdown bench-results/results.md \
+            --output-svg bench-results/results.svg \
+            "${EXTRA_ARGS[@]}"
+          cat bench-results/results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-${{ inputs.dataset }}-v${{ inputs.vocab_size }}
+          path: bench-results

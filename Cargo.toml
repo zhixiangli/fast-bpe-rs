@@ -37,6 +37,13 @@ arrow = { version = "59", default-features = false, features = ["pyarrow"], opti
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "bpe_bench"
+harness = false
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
