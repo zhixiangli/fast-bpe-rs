@@ -26,7 +26,7 @@ repos:
         entry: uv run pytest
         language: system
         pass_filenames: false
-        stages: [pre-commit]
+        stages: [pre-push]
 
       - id: rust-cargo-fmt
         name: "rust: cargo fmt --check"
@@ -40,32 +40,32 @@ repos:
         entry: cargo check --all-targets --all-features
         language: system
         pass_filenames: false
-        stages: [pre-commit]
+        stages: [pre-push]
 
       - id: rust-cargo-build
         name: "rust: cargo build"
         entry: cargo build --all-targets --all-features
         language: system
         pass_filenames: false
-        stages: [pre-commit]
+        stages: [pre-push]
 
       - id: rust-cargo-udeps
         name: "rust: cargo udeps"
         entry: cargo +nightly udeps --all-targets --all-features
         language: system
         pass_filenames: false
-        stages: [pre-commit]
+        stages: [manual]
 
       - id: rust-cargo-clippy
         name: "rust: cargo clippy"
         entry: cargo clippy --all-targets --all-features -- -D warnings
         language: system
         pass_filenames: false
-        stages: [pre-commit]
+        stages: [pre-push]
 
       - id: rust-cargo-test
         name: "rust: cargo test"
         entry: cargo test --all-features
         language: system
         pass_filenames: false
-        stages: [pre-commit]
+        stages: [pre-push]
