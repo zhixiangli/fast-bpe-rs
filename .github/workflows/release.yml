@@ -48,11 +48,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: wheel (ubuntu-latest)
+          - name: wheel (linux-x86_64)
             os: ubuntu-latest
-            artifact_name: wheels-ubuntu-latest
+            artifact_name: wheels-linux-x86_64
             command: build
             args: --release --strip --out dist
+            manylinux: "2_28"
+          - name: wheel (linux-aarch64)
+            os: ubuntu-24.04-arm
+            artifact_name: wheels-linux-aarch64
+            command: build
+            args: --release --strip --out dist
+            manylinux: "2_28"
           - name: wheel (macos-latest)
             os: macos-latest
             artifact_name: wheels-macos-latest
@@ -68,6 +75,7 @@ jobs:
             artifact_name: sdist
             command: sdist
             args: --out dist
+            manylinux: "off"
     env:
       RELEASE_REF: ${{ needs.release-please.outputs.sha || inputs.tag_name }}
     steps:
@@ -81,6 +89,7 @@ jobs:
         with:
           command: ${{ matrix.command }}
           args: ${{ matrix.args }}
+          manylinux: ${{ matrix.manylinux }}
 
       - name: Upload distribution artifact
         uses: actions/upload-artifact@v7
