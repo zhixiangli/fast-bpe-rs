@@ -50,6 +50,7 @@
 //!   `python`. Disabled by default.
 
 mod bpe;
+mod codec;
 mod error;
 mod merge_candidate_buckets;
 mod merge_sequence;
