@@ -112,7 +112,10 @@ def _build_adapter(
             _Adapter(
                 version=_common.pkg_version("fast-bpe-rs"),
                 input_format="shared vocab",
-                notes="uncached merge loop; default wheel allocator (mimalloc v3)",
+                notes=(
+                    "whole-piece lookup + DAT backtracking; "
+                    "default wheel allocator (mimalloc v3)"
+                ),
                 shared_vocab=True,
                 encode_one=bpe.encode_ordinary,
                 encode_batch=bpe.encode_ordinary_batch,

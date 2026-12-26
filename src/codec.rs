@@ -727,13 +727,11 @@ enum EncodeMode {
 }
 
 /// Lazily initialized encoder index accelerating `BPE::encode*`.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct EncodeIndex {
     mode: EncodeMode,
 }
 
-#[allow(dead_code)]
 impl EncodeIndex {
     pub(crate) fn build(
         merge_map: &FxHashMap<TokenIdPair, TokenId>,
