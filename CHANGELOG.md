@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.2](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.7.1...v0.7.2) (2026-12-26)
+
+
+### Performance Improvements
+
+* **decode:** use flat contiguous byte arena for BPE::decode ([#192](https://github.com/zhixiangli/fast-bpe-rs/issues/192)) ([1db2a16](https://github.com/zhixiangli/fast-bpe-rs/commit/1db2a16ec887e5facef67d77473f6768e9dff900))
+* **encode:** add streaming encoder with whole-piece lookup and DAT backtracking ([#193](https://github.com/zhixiangli/fast-bpe-rs/issues/193)) ([97722aa](https://github.com/zhixiangli/fast-bpe-rs/commit/97722aa1968f0921fb2804ed81f49f4d039738cb))
+
 ## [0.7.1](https://github.com/zhixiangli/fast-bpe-rs/compare/v0.7.0...v0.7.1) (2026-12-25)
 
 
