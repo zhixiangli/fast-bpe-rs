@@ -245,17 +245,19 @@ Rust：
 
 ## 为什么更快
 
-与朴素 BPE 训练实现相比，`fast-bpe-rs` 在训练过程中避免了每轮重复扫描整个语料。
+与朴素 BPE 实现相比，`fast-bpe-rs` 在训练阶段避免每轮重复扫描语料，并在推理阶段按需惰性构建零额外依赖的编解码索引。
 
 | 瓶颈 | 朴素实现 | `fast-bpe-rs` |
 | --- | --- | --- |
-| 查找最高频相邻对 | 每轮重新统计或扫描 | 使用频率桶维护当前最优候选对 |
-| 应用合并 | 重写整个 token 数组 | 在稀疏链表结构中原地拼接（splice） |
-| 更新相邻对频次 | 从头重建所有计数 | 仅更新受本次合并影响的相邻对 |
-| 重复分块 | 逐份独立处理 | 对分块去重并按出现频次加权 |
-| 初始统计 | 通常为串行 | 使用 Rayon 并行统计 |
+| 查找最高频相邻对（训练） | 每轮重新统计或扫描 | 使用频率桶维护当前最优候选对 |
+| 应用合并（训练） | 重写整个 token 数组 | 在稀疏链表结构中原地拼接（splice） |
+| 更新相邻对频次（训练） | 从头重建所有计数 | 仅更新受本次合并影响的相邻对 |
+| 重复分块（训练） | 逐份独立处理 | 对分块去重并按出现频次加权 |
+| 初始统计（训练） | 通常为串行 | 使用 Rayon 并行统计 |
+| 编码（推理） | 每次正则匹配堆分配 + `O(L²)` 重扫 | 流式正则切分 + 惰性整块查表、双字节对查表、短片段栈合并循环及仅含前缀的 DAT `O(L)` 回溯（非规范/稀疏词表自动回退到 `O(L log L)` 堆合并） |
+| 解码（推理） | 逐 token 哈希查表 + 未预分配收集 | 惰性连续字节 arena + 稠密 span 表（超大稀疏特殊 token ID 自动走稀疏回退） |
 
-整体而言，训练复杂度为 `O(N)` 的初始化加上每次学到合并后的局部 `O(k)` 更新，而不是反复进行 `O(N)` 全量重扫。
+整体而言，训练复杂度为 `O(N)` 初始化加上每次学到合并后的局部 `O(k)` 更新；推理索引通过 `OnceLock` 惰性初始化，使 `train()` / `train_arrow()` 零额外开销。
 
 ## 对比
 
@@ -272,11 +274,49 @@ Rust：
 
 ## 基准测试
 
-可复现的训练对比基准脚本位于 [`benchmarks/bench_train.py`](benchmarks/bench_train.py)（详见 [`benchmarks/README.md`](benchmarks/README.md)），同时 [`benches/bpe_bench.rs`](benches/bpe_bench.rs) 提供纯 Rust Criterion 微基准测试。正式对比数据仅通过公共 GitHub Actions 手动触发工作流 [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml)（`workflow_dispatch`）生成，不提交开发者本地工作站数据。
+正式对比基准在公共 GitHub Actions `ubuntu-latest`（4 CPU、15.6 GiB RAM）上通过 [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) 运行——详见 [workflow run `51873401053`](https://github.com/zhixiangli/fast-bpe-rs/actions/runs/51873401053)（`wikitext-103-raw-v1`，词表 `32768`，1 轮预热 + 3 轮交错计时，共享词表推理均已验证逐 token ID 严格一致）。完整脚本与公平性说明见 [`benchmarks/README.md`](benchmarks/README.md)（[`bench_train.py`](benchmarks/bench_train.py)、[`bench_encode.py`](benchmarks/bench_encode.py)、[`benchmarks/rust-compare/`](benchmarks/rust-compare/)），另有纯 Rust Criterion 微基准 [`benches/bpe_bench.rs`](benches/bpe_bench.rs)。
+
+### 训练（`wikitext-103-raw-v1`，1,165,029 条文档，539.30 MB UTF-8，词表 `32768`）
+
+运行器：`AMD EPYC 9V45`（4 CPU），Python 3.12.16。
+
+| 库 | 版本 | 输入 / 模式 | 中位数耗时 (s) | 吞吐量 (MB/s) | 峰值 RSS (MiB) | 相对耗时 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| **`fast-bpe-rs`**（`train_arrow`） | `0.7.0` | arrow-ipc (Utf8) | **10.85** | **49.72** | **1183.2** | **1.00× (#1)** |
+| **`fast-bpe-rs`**（`train`） | `0.7.0` | python `list[str]` | **11.29** | **47.75** | 1523.9 | 1.04× |
+| `rustbpe` | `0.1.0` | python `list[str]` | 17.16 | 31.42 | 1269.5 | 1.58× |
+| `tokenizers` | `0.23.3` | python `list[str]` | 33.23 | 16.23 | 1531.8 | 3.06× |
+
+在小规模训练切片（`wikitext-2-raw-v1`，200 条文档，词表 `1024`，`AMD EPYC 9V74`）上，`fast-bpe-rs` 同样位列 **#1**（**`0.0115 s`**，对比 `rustbpe` `0.0136 s` [`1.18×`]、`tokenizers` `0.0311 s` [`2.70×`]、`minbpe` `9.3644 s` [`814×`]）。
+
+### Python 推理（`wikitext-103-raw-v1` 测试集，2,891 条文档，1.29 MB UTF-8，词表 `32768`）
+
+运行器：`AMD EPYC 9V45`（4 CPU），Python 3.12.16。`fast-bpe-rs` 在**全部 4 项 Python 推理测试中均为 #1**，且拥有**最低峰值 RSS（`66.4 MiB`）**。
+
+| 操作 | **`fast-bpe-rs` `0.7.0`** | `tiktoken` `0.14.0` | `rustbpe` `0.1.0` | `tokenizers` `0.23.3` | 相对第 2 名加速 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `encode`（2,891 条文档） | **0.0516 s**（`24.93 MB/s`） | 0.0570 s | 0.1044 s | 0.2415 s | **1.10×**（`tiktoken`） |
+| `encode_long`（单条 1.29 MB） | **0.0425 s**（`30.37 MB/s`） | 0.0540 s | 0.0955 s | 0.4454 s | **1.27×**（`tiktoken`） |
+| `encode_batch`（2,891 条，并行） | **0.0236 s**（`54.49 MB/s`） | 0.0645 s | 0.0475 s | 0.1233 s | **2.01×**（`rustbpe`）/ **2.73×**（`tiktoken`） |
+| `decode`（2,891 条 → `str`） | **0.0054 s**（`237.91 MB/s`） | 0.0095 s | 7.3939 s | 0.0288 s | **1.76×**（`tiktoken`） |
+| 峰值 RSS (MiB) | **66.4** | 68.4 | 1273.0* | 262.4 | — |
+
+*\*`rustbpe` 不支持加载外部词表，因此在未计时的准备阶段于同一训练集上自行训练（峰值 RSS 包含该过程），且已验证 token ID 完全一致。在包含 `minbpe` 的 200 条文档切片（`0.10 MB`）上，`fast-bpe-rs` 在 `encode`（`0.0039 s` vs. `tiktoken` `0.0042 s`、`minbpe` `0.1406 s`）、`encode_batch`（`0.0017 s` vs. `tiktoken` `0.0043 s`、`minbpe` `0.1424 s`）和 `decode`（`0.0005 s` vs. `tiktoken` `0.0007 s`、`minbpe` `0.0013 s`）上均排名 #1。*
+
+### 纯 Rust 推理（`wikitext-103-raw-v1` 测试集，2,891 条文档，1.29 MB UTF-8，词表 `32768`）
+
+运行器：`Intel Xeon Platinum 8573C`（4 CPU），`rustc 1.101.0`，两个 crate 均使用 **Rust 默认系统分配器**（未启用 `mimalloc`）。
+
+| 操作 | **`fast-bpe-rs` `0.7.0`** | `rust-gems-bpe` `0.2.4` | 加速比 |
+| --- | ---: | ---: | ---: |
+| `encode_split`（GPT 正则 + 编码） | **0.0439 s**（`29.31 MB/s`） | 0.0513 s（`25.09 MB/s`） | **1.17× (#1)** |
+| `encode_split_batch`（Rayon 并行） | **0.0232 s**（`55.54 MB/s`） | 0.0266 s（`48.34 MB/s`） | **1.15× (#1)** |
+| `decode_split`（`&[u32] -> Vec<u8>`） | **0.0029 s**（`447.03 MB/s`） | 0.0036 s（`362.52 MB/s`） | **1.23× (#1)** |
+
+*公平性说明：`fast-bpe-rs` 的 Python wheel 默认启用 `mimalloc` v3（与 PyPI 发布包一致），纯 Rust `rust-compare` 双方均使用默认分配器。在未切分的原始文本测试（`encode_raw`）中，`fast-bpe-rs` 对所有正则统一经由 `fancy-regex` 执行（`(?s).+`，不做特定正则捷径），耗时 `0.0264 s`，对比无正则的 `rust-gems-bpe` `encode_via_backtracking(&[u8])`（`0.0241 s`，`1.10×`）。详见 [`benchmarks/README.md`](benchmarks/README.md)。*
 
 ## 不适用场景与局限
 
-- **暂未发布正式对比基准数据表。** 可运行 [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) 或 [`benchmarks/bench_train.py`](benchmarks/bench_train.py) 在目标运行器上生成中位数/最小值/最大值耗时、吞吐量、峰值 RSS 表格与 SVG 图表。
 - **`load_tiktoken` 要求基础字节使用恒等 rank `0..=255`。** 对单字节范围做了重排的词表（如 `cl100k_base`）会以格式错误拒绝。
 - **暂不支持流式 Arrow / Parquet 训练。** 输入的 `Array` / `ChunkedArray` 列需能放入内存；`RecordBatchReader` 流式支持计划在后续版本提供。
 - **不支持 WordPiece、Unigram 或 SentencePiece。** 仅实现字节级 BPE。

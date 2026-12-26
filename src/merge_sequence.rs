@@ -52,6 +52,7 @@ pub(crate) struct MergeSequence {
 
 impl MergeSequence {
     /// Creates a merge_sequence containing exactly one pre-tokenized token.
+    #[cfg(test)]
     pub(crate) fn from_token_id(token_id: TokenId) -> Self {
         Self {
             slots: vec![Some(MergeNode {

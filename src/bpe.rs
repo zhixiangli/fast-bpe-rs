@@ -1,4 +1,4 @@
-use crate::codec::DecodeIndex;
+use crate::codec::{DecodeIndex, EncodeIndex};
 use crate::error::BPEError;
 use crate::merge_candidate_buckets::MergeCandidateBuckets;
 use crate::merge_sequence::MergeSequence;
@@ -93,6 +93,8 @@ pub struct BPE {
     pub(crate) merge_map: FxHashMap<TokenIdPair, TokenId>, // token-id pair -> merged id
     /// Lazily initialized flat-arena index for fast `decode` (and shared with `EncodeIndex`).
     decode_index: OnceLock<DecodeIndex>,
+    /// Lazily initialized encoder index (whole-piece lookup + DAT backtracking / heap fallback).
+    encode_index: OnceLock<EncodeIndex>,
 
     // Training-time index structures.
     //
@@ -310,6 +312,7 @@ impl BPE {
             vocab,
             merge_map: FxHashMap::default(),
             decode_index: OnceLock::new(),
+            encode_index: OnceLock::new(),
             merge_sequences: Vec::new(),
             merge_candidate_buckets: MergeCandidateBuckets::default(),
             token_id_pair_info: FxHashMap::default(),
@@ -830,13 +833,32 @@ impl BPE {
         doc: &str,
         special_split_pattern: Option<&Regex>,
     ) -> Vec<TokenId> {
-        let mut merge_sequences = self.split_with_special_pattern(doc, special_split_pattern);
-        let mut encoded = Vec::new();
-
-        for merge_sequence in &mut merge_sequences {
-            self.apply_merges_in_place(merge_sequence);
-            encoded.extend(merge_sequence.iter().map(|(_, node)| node.token_id));
+        if doc.is_empty() && special_split_pattern.is_none() {
+            return Vec::new();
         }
+        let decode = self.decode_index();
+        let encode = self.encode_index(decode);
+        let cap = if doc.is_empty() { 0 } else { doc.len() / 2 + 1 };
+        let mut encoded = Vec::with_capacity(cap);
+
+        Self::for_each_segment_between_specials(
+            doc,
+            special_split_pattern,
+            |segment| match segment {
+                Segment::Regular(segment) => {
+                    if !segment.is_empty() {
+                        for chunk in Self::split_matches(&self.split_pattern, segment) {
+                            encode.encode_piece_into(chunk.as_bytes(), decode, &mut encoded);
+                        }
+                    }
+                }
+                Segment::Special(special) => {
+                    if let Some(&token_id) = self.special_tokens.get(special) {
+                        encoded.push(token_id);
+                    }
+                }
+            },
+        );
 
         encoded
     }
@@ -844,6 +866,11 @@ impl BPE {
     pub(crate) fn decode_index(&self) -> &DecodeIndex {
         self.decode_index
             .get_or_init(|| DecodeIndex::build(&self.vocab))
+    }
+
+    fn encode_index(&self, decode: &DecodeIndex) -> &EncodeIndex {
+        self.encode_index
+            .get_or_init(|| EncodeIndex::build(&self.merge_map, &self.vocab, decode))
     }
 
     /// Decodes token ids back into bytes, skipping unknown ids.
@@ -858,18 +885,10 @@ impl BPE {
     /// never merge with surrounding text.
     #[cfg(test)]
     fn split(&self, doc: impl AsRef<str>) -> Vec<MergeSequence> {
-        self.split_with_special_pattern(doc.as_ref(), self.special_split_pattern.as_ref())
-    }
-
-    fn split_with_special_pattern(
-        &self,
-        doc: &str,
-        special_split_pattern: Option<&Regex>,
-    ) -> Vec<MergeSequence> {
         let mut merge_sequences = Vec::new();
         Self::for_each_segment_between_specials(
-            doc,
-            special_split_pattern,
+            doc.as_ref(),
+            self.special_split_pattern.as_ref(),
             |segment| match segment {
                 Segment::Regular(segment) => {
                     merge_sequences.extend(
@@ -904,6 +923,7 @@ impl BPE {
         });
         self.merge_map.clear();
         self.decode_index = OnceLock::new();
+        self.encode_index = OnceLock::new();
         self.clear_training_buffers();
     }
 }
@@ -1480,5 +1500,123 @@ mod tests {
     fn bpe_is_send_sync_and_debug() {
         fn assert_traits<T: Send + Sync + std::fmt::Debug>() {}
         assert_traits::<BPE>();
+    }
+
+    #[test]
+    fn encode_ordinary_ignores_in_range_and_sparse_special_tokens() {
+        let mut bpe =
+            BPE::new(None, Some([("<eos>", 256), ("<pad>", u32::MAX - 1)])).expect("valid config");
+        bpe.train(280, ["hello world <eos> hi <pad> hello hi there"]);
+
+        let input = "<eos>hi<pad>";
+        let ordinary = bpe.encode_ordinary(input);
+        assert!(!ordinary.contains(&256));
+        assert!(!ordinary.contains(&(u32::MAX - 1)));
+        assert_eq!(bpe.decode(ordinary), input.as_bytes());
+
+        let with_special = bpe.encode(input);
+        assert!(with_special.contains(&256));
+        assert!(with_special.contains(&(u32::MAX - 1)));
+        assert_eq!(bpe.decode(with_special), input.as_bytes());
+    }
+
+    #[test]
+    fn encode_retrain_invalidates_encode_index() {
+        let mut bpe = BPE::new(Some(r"(?s).+"), None::<Vec<(&str, u32)>>).expect("valid pattern");
+        bpe.train(257, ["abab"]);
+        assert!(bpe.encode_index.get().is_none());
+        assert_eq!(bpe.encode("ab"), vec![256]);
+        assert!(bpe.encode_index.get().is_some());
+
+        bpe.train(257, ["cdcd"]);
+        assert!(bpe.encode_index.get().is_none());
+        assert_eq!(bpe.encode("ab"), vec![b'a' as u32, b'b' as u32]);
+        assert_eq!(bpe.encode("cd"), vec![256]);
+    }
+
+    #[test]
+    fn encode_batch_concurrent_init_matches_sequential() {
+        let mut bpe = BPE::new(None, None::<Vec<(&str, u32)>>).expect("valid config");
+        let corpus = [
+            "the quick brown fox jumps over the lazy dog",
+            "pack my box with five dozen liquor jugs",
+            "sphinx of black quartz judge my vow",
+            "how vexingly quick daft zebras jump",
+        ];
+        bpe.train(300, corpus);
+
+        let path = std::env::temp_dir().join(format!(
+            "fast_bpe_rs_concurrent_init_{}.json",
+            std::process::id()
+        ));
+        bpe.save(&path).expect("save should succeed");
+        let loaded_batch = BPE::load(&path).expect("load should succeed");
+        let loaded_seq = BPE::load(&path).expect("load should succeed");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(loaded_batch.encode_index.get().is_none());
+        let docs: Vec<String> = (0..256)
+            .map(|i| {
+                format!(
+                    "doc {i}: {} {}",
+                    corpus[i % corpus.len()],
+                    "ab".repeat(i % 25)
+                )
+            })
+            .collect();
+        let batch_out = loaded_batch.encode_ordinary_batch(&docs);
+        let seq_out: Vec<Vec<u32>> = docs.iter().map(|d| loaded_seq.encode_ordinary(d)).collect();
+        assert_eq!(batch_out, seq_out);
+    }
+
+    #[test]
+    fn load_u32_max_and_non_canonical_merges_encode_and_decode_correctly() {
+        let pid = std::process::id();
+        let max_path = std::env::temp_dir().join(format!("fast_bpe_rs_u32_max_{pid}.json"));
+        let max_json = format!(
+            r#"{{"version":1,"split_pattern":"(?s).+","special_tokens":{{}},"merges":[[[97,98],{}]]}}"#,
+            u32::MAX
+        );
+        std::fs::write(&max_path, max_json).expect("write should succeed");
+        let max_bpe = BPE::load(&max_path).expect("load u32::MAX merge should succeed");
+        let _ = std::fs::remove_file(&max_path);
+
+        let long_max = format!("{}abab{}", "x".repeat(30), "y".repeat(30));
+        for sample in ["ab", "xaby", long_max.as_str()] {
+            let encoded = max_bpe.encode(sample);
+            assert!(encoded.contains(&u32::MAX));
+            assert_eq!(encoded, max_bpe.encode_bytes_with_merges(sample.as_bytes()));
+            assert_eq!(max_bpe.decode(encoded), sample.as_bytes());
+        }
+
+        let nc_path = std::env::temp_dir().join(format!("fast_bpe_rs_non_canon_{pid}.json"));
+        let nc_json = r#"{"version":1,"split_pattern":"(?s).+","special_tokens":{},"merges":[[[97,98],256],[[98,99],257],[[97,257],258]]}"#;
+        std::fs::write(&nc_path, nc_json).expect("write should succeed");
+        let nc_bpe = BPE::load(&nc_path).expect("load non-canonical merges should succeed");
+        let _ = std::fs::remove_file(&nc_path);
+
+        let long_nc = "abc".repeat(25);
+        for sample in ["ab", "abc", "aabc", long_nc.as_str()] {
+            let encoded = nc_bpe.encode(sample);
+            assert_eq!(encoded, nc_bpe.encode_bytes_with_merges(sample.as_bytes()));
+            assert_eq!(nc_bpe.decode(encoded), sample.as_bytes());
+        }
+    }
+
+    #[test]
+    fn encode_whole_string_pattern_with_specials_and_newlines() {
+        let mut bpe = BPE::new(Some(r"(?s).+"), Some([("<eos>", 500)])).expect("valid config");
+        bpe.train(258, ["a\na\n", "b\ncb\nc"]);
+
+        assert_eq!(bpe.encode(""), Vec::<u32>::new());
+        assert_eq!(bpe.encode("<eos>"), vec![500]);
+
+        let text = "a\n<eos>b\nc";
+        let encoded = bpe.encode(text);
+        let mut expected = bpe.encode_bytes_with_merges(b"a\n");
+        expected.push(500);
+        expected.extend(bpe.encode_bytes_with_merges(b"b\nc"));
+        assert_eq!(encoded, expected);
+        assert_eq!(bpe.decode(encoded), text.as_bytes());
     }
 }
