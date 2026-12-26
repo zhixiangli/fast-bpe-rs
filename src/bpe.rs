@@ -1,3 +1,4 @@
+use crate::codec::DecodeIndex;
 use crate::error::BPEError;
 use crate::merge_candidate_buckets::MergeCandidateBuckets;
 use crate::merge_sequence::MergeSequence;
@@ -12,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasherDefault;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// One unique training chunk plus the number of corpus occurrences it represents.
@@ -89,6 +91,8 @@ pub struct BPE {
     pub(crate) vocab: FxHashMap<TokenId, Vec<u8>>, // id -> bytes
     /// Learned merge rules keyed by `(left, right)` token pairs.
     pub(crate) merge_map: FxHashMap<TokenIdPair, TokenId>, // token-id pair -> merged id
+    /// Lazily initialized flat-arena index for fast `decode` (and shared with `EncodeIndex`).
+    decode_index: OnceLock<DecodeIndex>,
 
     // Training-time index structures.
     //
@@ -305,6 +309,7 @@ impl BPE {
             special_tokens: special_token_map,
             vocab,
             merge_map: FxHashMap::default(),
+            decode_index: OnceLock::new(),
             merge_sequences: Vec::new(),
             merge_candidate_buckets: MergeCandidateBuckets::default(),
             token_id_pair_info: FxHashMap::default(),
@@ -836,13 +841,14 @@ impl BPE {
         encoded
     }
 
+    pub(crate) fn decode_index(&self) -> &DecodeIndex {
+        self.decode_index
+            .get_or_init(|| DecodeIndex::build(&self.vocab))
+    }
+
     /// Decodes token ids back into bytes, skipping unknown ids.
     pub fn decode(&self, token_ids: impl IntoIterator<Item = TokenId>) -> Vec<u8> {
-        token_ids
-            .into_iter()
-            .filter_map(|id| self.vocab.get(&id))
-            .flat_map(|bytes| bytes.iter().copied())
-            .collect()
+        self.decode_index().decode(token_ids)
     }
 
     /// Splits input text into independently-encodable merge_sequences.
@@ -897,6 +903,7 @@ impl BPE {
             *token_id < BASE_VOCAB_SIZE || special_token_ids.contains(token_id)
         });
         self.merge_map.clear();
+        self.decode_index = OnceLock::new();
         self.clear_training_buffers();
     }
 }
@@ -1457,5 +1464,21 @@ mod tests {
         );
         assert!(ranks.windows(2).all(|w| w[0].1 < w[1].1));
         assert_eq!(ranks.last(), Some(&(b"abab".to_vec(), 259)));
+    }
+
+    #[test]
+    fn decode_resets_cached_index_after_retrain() {
+        let mut bpe = BPE::new(Some(r"(?s).+"), None::<Vec<(&str, u32)>>).expect("valid pattern");
+        bpe.train(257, ["abab"]);
+        assert_eq!(bpe.decode([256]), b"ab");
+
+        bpe.train(257, ["cdcd"]);
+        assert_eq!(bpe.decode([256]), b"cd");
+    }
+
+    #[test]
+    fn bpe_is_send_sync_and_debug() {
+        fn assert_traits<T: Send + Sync + std::fmt::Debug>() {}
+        assert_traits::<BPE>();
     }
 }
