@@ -245,17 +245,19 @@ Rust:
 
 ## Why It Is Fast
 
-Compared with a textbook BPE trainer, `fast-bpe-rs` avoids repeated full-corpus rescans during training.
+Compared with a textbook BPE implementation, `fast-bpe-rs` avoids repeated full-corpus rescans during training and builds lazy, zero-dependency inference indexes on first encode/decode.
 
 | Bottleneck | Naive approach | `fast-bpe-rs` |
 | --- | --- | --- |
-| Best-pair lookup | Recount or rescan every round | Frequency buckets for the current best pair |
-| Applying a merge | Rewrite token arrays | In-place splice in a sparse linked structure |
-| Pair-count updates | Rebuild counts from scratch | Update only neighboring pairs touched by the merge |
-| Repeated chunks | Process each copy independently | Deduplicate chunks and weight them by frequency |
-| Initial counting | Often sequential | Parallelized with Rayon |
+| Best-pair lookup (train) | Recount or rescan every round | Frequency buckets for the current best pair |
+| Applying a merge (train) | Rewrite token arrays | In-place splice in a sparse linked structure |
+| Pair-count updates (train) | Rebuild counts from scratch | Update only neighboring pairs touched by the merge |
+| Repeated chunks (train) | Process each copy independently | Deduplicate chunks and weight them by frequency |
+| Initial counting (train) | Often sequential | Parallelized with Rayon |
+| Encoding | Per-match heap allocations + `O(L²)` rescan | Streaming regex splits + lazy whole-piece lookup, 2-byte pair table, stack merge loop, and prefix-only DAT `O(L)` backtracking (with `O(L log L)` heap fallback for non-canonical/sparse merges) |
+| Decoding | Hash map lookup per token + unreserved byte collect | Lazy flat contiguous byte arena + dense span table (sparse fallback for huge special-token IDs) |
 
-At a high level, training is `O(N)` setup plus local `O(k)` updates per learned merge, rather than repeated `O(N)` full rescans.
+At a high level, training is `O(N)` setup plus local `O(k)` updates per learned merge, while inference indexes initialize lazily via `OnceLock` so `train()` / `train_arrow()` incur zero inference-index overhead.
 
 ## Comparison
 
@@ -272,11 +274,49 @@ Feature comparison against common BPE libraries (reflecting `fast-bpe-rs` on `ma
 
 ## Benchmarks
 
-A reproducible comparative training benchmark harness lives in [`benchmarks/bench_train.py`](benchmarks/bench_train.py) (see [`benchmarks/README.md`](benchmarks/README.md)), alongside a pure-Rust Criterion suite in [`benches/bpe_bench.rs`](benches/bpe_bench.rs). Official comparative numbers are produced on public GitHub Actions runners via the manual [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) (`workflow_dispatch`) workflow rather than on developer workstations.
+Official comparative benchmarks run on public GitHub Actions `ubuntu-latest` (4 CPUs, 15.6 GiB RAM) via [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) — see [workflow run `51873401053`](https://github.com/zhixiangli/fast-bpe-rs/actions/runs/51873401053) (`wikitext-103-raw-v1`, vocab `32768`, 3 interleaved timed runs after 1 warmup, exact token-ID parity verified on all shared-vocab inference harnesses). Full harnesses and methodology live in [`benchmarks/README.md`](benchmarks/README.md) ([`bench_train.py`](benchmarks/bench_train.py), [`bench_encode.py`](benchmarks/bench_encode.py), [`benchmarks/rust-compare/`](benchmarks/rust-compare/)), alongside a pure-Rust Criterion suite in [`benches/bpe_bench.rs`](benches/bpe_bench.rs).
+
+### Training (`wikitext-103-raw-v1`, 1,165,029 docs, 539.30 MB UTF-8, vocab `32768`)
+
+Runner: `AMD EPYC 9V45` (4 CPUs), Python 3.12.16.
+
+| Library | Version | Input / Mode | Median (s) | Throughput (MB/s) | Peak RSS (MiB) | Relative |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| **`fast-bpe-rs`** (`train_arrow`) | `0.7.0` | arrow-ipc (Utf8) | **10.85** | **49.72** | **1183.2** | **1.00× (#1)** |
+| **`fast-bpe-rs`** (`train`) | `0.7.0` | python `list[str]` | **11.29** | **47.75** | 1523.9 | 1.04× |
+| `rustbpe` | `0.1.0` | python `list[str]` | 17.16 | 31.42 | 1269.5 | 1.58× |
+| `tokenizers` | `0.23.3` | python `list[str]` | 33.23 | 16.23 | 1531.8 | 3.06× |
+
+On the small training slice (`wikitext-2-raw-v1`, 200 docs, vocab `1024`, `AMD EPYC 9V74`), `fast-bpe-rs` is also **#1** at **`0.0115 s`** vs. `rustbpe` (`0.0136 s`, `1.18×`), `tokenizers` (`0.0311 s`, `2.70×`), and `minbpe` (`9.3644 s`, `814×`).
+
+### Python Inference (`wikitext-103-raw-v1` test, 2,891 docs, 1.29 MB UTF-8, vocab `32768`)
+
+Runner: `AMD EPYC 9V45` (4 CPUs), Python 3.12.16. `fast-bpe-rs` ranks **#1 across all four Python operations** with the **lowest peak RSS (`66.4 MiB`)**.
+
+| Operation | **`fast-bpe-rs` `0.7.0`** | `tiktoken` `0.14.0` | `rustbpe` `0.1.0` | `tokenizers` `0.23.3` | Speedup vs. #2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `encode` (2,891 docs) | **0.0516 s** (`24.93 MB/s`) | 0.0570 s | 0.1044 s | 0.2415 s | **1.10×** (`tiktoken`) |
+| `encode_long` (1 × 1.29 MB doc) | **0.0425 s** (`30.37 MB/s`) | 0.0540 s | 0.0955 s | 0.4454 s | **1.27×** (`tiktoken`) |
+| `encode_batch` (2,891 docs, parallel) | **0.0236 s** (`54.49 MB/s`) | 0.0645 s | 0.0475 s | 0.1233 s | **2.01×** (`rustbpe`) / **2.73×** (`tiktoken`) |
+| `decode` (2,891 docs → `str`) | **0.0054 s** (`237.91 MB/s`) | 0.0095 s | 7.3939 s | 0.0288 s | **1.76×** (`tiktoken`) |
+| Peak RSS (MiB) | **66.4** | 68.4 | 1273.0* | 262.4 | — |
+
+*\*`rustbpe` has no external vocabulary loader, so its harness trains on the same split during untimed setup (included in Peak RSS); exact token-ID match was verified. On the 200-doc `minbpe` slice (`0.10 MB`), `fast-bpe-rs` is #1 on `encode` (`0.0039 s` vs. `tiktoken` `0.0042 s`, `minbpe` `0.1406 s`), `encode_batch` (`0.0017 s` vs. `tiktoken` `0.0043 s`, `minbpe` `0.1424 s`), and `decode` (`0.0005 s` vs. `tiktoken` `0.0007 s`, `minbpe` `0.0013 s`).*
+
+### Pure-Rust Inference (`wikitext-103-raw-v1` test, 2,891 docs, 1.29 MB UTF-8, vocab `32768`)
+
+Runner: `Intel Xeon Platinum 8573C` (4 CPUs), `rustc 1.101.0`, both crates compiled with the **default Rust system allocator** (no `mimalloc`).
+
+| Operation | **`fast-bpe-rs` `0.7.0`** | `rust-gems-bpe` `0.2.4` | Speedup |
+| --- | ---: | ---: | ---: |
+| `encode_split` (GPT regex + encode) | **0.0439 s** (`29.31 MB/s`) | 0.0513 s (`25.09 MB/s`) | **1.17× (#1)** |
+| `encode_split_batch` (Rayon parallel) | **0.0232 s** (`55.54 MB/s`) | 0.0266 s (`48.34 MB/s`) | **1.15× (#1)** |
+| `decode_split` (`&[u32] -> Vec<u8>`) | **0.0029 s** (`447.03 MB/s`) | 0.0036 s (`362.52 MB/s`) | **1.23× (#1)** |
+
+*Fairness notes: Python wheels for `fast-bpe-rs` ship with `mimalloc` v3 (matching PyPI), while pure-Rust `rust-compare` uses the default allocator for both crates. For unsplit raw text (`encode_raw`), `fast-bpe-rs` evaluates `(?s).+` uniformly through `fancy-regex` with no pattern-specific shortcuts (`0.0264 s` vs. `rust-gems-bpe`'s regex-free `encode_via_backtracking(&[u8])` at `0.0241 s`, `1.10×`). See [`benchmarks/README.md`](benchmarks/README.md) for full methodology disclosures.*
 
 ## When NOT to Use / Limitations
 
-- **No published official benchmark table yet.** Run [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) or [`benchmarks/bench_train.py`](benchmarks/bench_train.py) to generate median/min/max timing, throughput, and peak RSS tables plus an SVG chart on your target runner.
 - **`load_tiktoken` requires identity base byte ranks `0..=255`.** Vocabularies that permute the single-byte range (such as `cl100k_base`) are rejected cleanly with a format error.
 - **No streaming Arrow / Parquet training yet.** Input `Array` / `ChunkedArray` columns must fit in memory; `RecordBatchReader` streaming is planned for a later release.
 - **No WordPiece, Unigram, or SentencePiece support.** Only byte-level BPE is implemented.
